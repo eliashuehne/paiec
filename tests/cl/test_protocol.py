@@ -97,6 +97,18 @@ def test_outputs_pair_up_and_end_scores_are_added(dev_setup):
     assert (run_dir / "summary.csv").is_file()
 
 
+def test_steps_table_keeps_different_state_fields(dev_setup):
+    @dataclass
+    class Rich(Spy):
+        def state(self):
+            return {"state_floats": 1, "extra": 2.5}
+
+    run_dir = _run(dev_setup, {"plain": Spy(), "rich": Rich()})
+    steps = pd.read_csv(run_dir / "steps.csv")
+    assert steps.loc[steps["learner"] == "rich", "extra"].eq(2.5).all()
+    assert steps.loc[steps["learner"] == "plain", "extra"].isna().all()
+
+
 def test_refuses_sealed_benchmarks_and_unknown_memory(dev_setup):
     stream = Stream("chronological", 0, ("d0",), ("d1", "sealed"))
     with pytest.raises(SealedDataError):

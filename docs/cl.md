@@ -206,6 +206,13 @@ with drift over time.
 6. **Pairs.** The same selection as `scripts/run_eval.py`: the first 20 pairs
    by subject id, at most 200 evaluation questions per pair. Pool sizes M = 1
    and 2 by default.
+7. **Mixed runs (`--run-size R`).** On the platform, one `labeled` list holds
+   the labels of all benchmarks in the run. With R > 1, R consecutive steps
+   make one run. Each benchmark's pairs are cut into the same seeded pools of
+   M as before, and the j-th pool of each benchmark joins run j. All members
+   of a run get the run's combined labels. Then the R benchmarks are observed
+   in stream order. LfHL uses only the labels of its own benchmark, so its
+   scores do not change (a test checks this to 1e-12).
 
 All learners in one run see the same stream, so their scores pair up.
 
@@ -253,10 +260,37 @@ benchmarks, and the number of folds or seeds that improve, as in the report.
 | Id | Direction | Hypothesis | Expected gain | Status |
 |---|---|---|---|---|
 | A | Online empirical Bayes | A sequential update of (ℓ, τ, σ, ρ, ω) after each benchmark matches the grid fit and follows drift | Small; sets up the protocol | Not started |
-| B | Test-time adaptation in one run | The `labeled` list contains other benchmarks of the same run. They can set the base level ℓ, which replaces the hand-set 0.35 | Small to medium on shifted data | Not started |
+| B | Test-time adaptation in one run | The `labeled` list contains other benchmarks of the same run. They can set the base level ℓ, which replaces the hand-set 0.35 | Small to medium on shifted data, from budget 1 only | In progress (7.1) |
 | C | Persistent memory | Memories of system ability (by recovered identity), question shifts and family priors give better priors than N(0, ·) | Small in S1, large in S2 | Not started |
 | D | Continual meta-learned predictor | A neural process or set transformer, trained as a residual on LfHL with replay or EWC | Unknown; risk that it only copies LfHL | Not started |
 | E | Acquisition bandit | A policy that buys questions other systems also buy makes question shifts active more often | Small to medium with pooling | Not started |
+
+### 7.1 Direction B: run shift (`learners/run_adaptive.py`)
+
+LfHL gives each benchmark an independent level, β_b ~ N(0, ρτ²). Learner
+`run_adaptive` adds one shift that all benchmarks of a run share:
+
+β_b = μ + e_b,  e_b ~ N(0, ρτ²),  μ ~ N(0, κ²)
+
+- For a target on benchmark b, each other benchmark b' in `labeled` sends a
+  Gaussian message about μ. The message comes from LfHL's posterior of β_b':
+  the learner removes the prior N(0, ρτ²) and integrates β_b' out.
+- The message of b itself is not used, because the labels of b already move
+  β_b.
+- The learner refits the posterior of b with all starts shifted by the mean
+  of μ. It adds the variance of μ to the predictive variance.
+- With κ = 0, or with no other benchmark in `labeled`, the prediction is
+  exactly the LfHL prediction (a test checks this).
+- At budget 0, `labeled` is empty. Thus B cannot change the budget-0 error
+  of section 3.
+
+**The continual part: κ.** If the drift is shared, the level deviations of
+consecutive benchmarks are correlated. After each observed benchmark, the
+learner calculates its deviation d (logit of the accuracy of its pairs minus
+the mean start logit). κ² is a discounted mean of d_t · d_(t−1) (factor 0.95),
+with a prior of κ0 = 0.25 worth 5 observations. The warm-up benchmarks, in date
+order, give the first updates. The learner keeps 5 numbers (memory class
+`parameters`). Use `--kappa <value>` to fix κ instead.
 
 ## 8. Code layout
 

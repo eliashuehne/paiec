@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from .learners import FrozenLfHL, RefitLfHL
+from .learners import FrozenLfHL, RefitLfHL, RunAdaptiveLfHL
 
 REGISTRY: dict[str, Callable[..., object]] = {
     "frozen_lfhl": FrozenLfHL,
     "refit_lfhl": RefitLfHL,
+    "run_adaptive": RunAdaptiveLfHL,
 }
 
 
