@@ -1,0 +1,177 @@
+# Continual learning for PAIEC
+
+Written in Simplified Technical English (ASD-STE100).
+
+This document is the reference for the continual-learning (CL) work of the
+INFO290T class project. It gives the purpose, the held-out test, the protocol,
+the research directions and the experiment log. All CL work is on branch
+`cl/main` and on feature branches from it. Branch `main` keeps the frozen
+competition state of the [technical report](../report/LfHL.tex).
+
+## 1. Purpose
+
+LfHL predicts P(correct) for a system on a question of an unseen benchmark. It
+fits its hyperparameters one time, with a grid search over the public
+benchmarks. After that, it does not change.
+
+The CL goal is a predictor that improves as benchmarks arrive in a stream. We
+measure three properties:
+
+- **Forward transfer.** Does the predictor score better on a new benchmark after
+  it has seen more benchmarks?
+- **Stability.** Does the predictor keep its performance on old benchmarks
+  after it learns new ones?
+- **Adaptation.** Does the predictor correct a shift in the data, for example
+  the shift between public and platform data that the report found?
+
+The report gives an important limit. Features learned on other benchmarks
+improve ALC by 0.001 or less. Thus we expect small forward transfer on new
+benchmarks (scenario S1). We expect larger gains where knowledge can be used
+again (scenario S2).
+
+## 2. Held-out test
+
+### 2.1 Why we need it
+
+The competition is closed. We cannot score on the hidden Codabench benchmarks.
+Thus we make our own sealed test from the public Measurement DB, revision
+`54074453`.
+
+LfHL had no held-out test. Its cross-validation used all 160 benchmarks, and
+`artifacts/*.npz` were trained on all of them. Thus:
+
+- Do not score the released weights in `artifacts/` on the held-out test.
+- Refit LfHL on the development benchmarks only. Use that refit as the
+  baseline.
+
+### 2.2 The rule (chronological)
+
+The held-out test contains the newest benchmarks. CL learns from the past and
+is tested on the future.
+
+1. The universe is `paiec.schema.training_benchmarks` (160 benchmarks).
+2. A unit is one benchmark family from `configs/lift/benchmark_groups.json`,
+   or one benchmark without a family. A family never crosses the boundary.
+3. The date of a unit is the earliest `release_date` of its members.
+4. Sort the dated units by date. Seal the newest units until at least 20% of
+   the benchmarks and at least 20% of the scoreable pairs are sealed.
+5. Undated benchmarks stay in development.
+6. Scenario S2: in the development benchmarks, the newest 20% of subjects (by
+   `subjects.parquet.release_date`) are sealed "future systems".
+
+`configs/cl/holdout.json` keeps the frozen result with a SHA-256 check.
+`paiec.cl.holdout` makes and loads this file.
+
+### 2.3 Rules for use
+
+- Do all tuning and model selection on development benchmarks only.
+- Score the held-out test only with `--final`. Each final run is recorded in
+  `runs/cl/final_log.jsonl`.
+- Score the held-out test in platform conditions: pools of M = 1, 2, 5 and all
+  (M = 2 is the main result), random acquisition, at most 20 pairs per
+  benchmark and 200 evaluation questions per pair.
+
+### 2.4 Composition
+
+The composition of the held-out test, compared with development, is added
+here when the file is frozen (commit C3).
+
+## 3. Baseline to beat
+
+The baseline is LfHL and its `start035` variant, refit on development
+benchmarks only and scored one time on the held-out test. The values are added
+here after the re-baseline.
+
+For context only, Table 1 of the report gives these cross-validated ALC values
+on all 160 benchmarks: M = 1 .2096, M = 2 .2067, M = 5 .2026, M ≤ 20 .1968.
+These values do not compare directly with held-out values.
+
+## 4. Scenarios
+
+| Scenario | Stream | What can transfer | Expected gain |
+|---|---|---|---|
+| S1: new benchmarks | One benchmark is one task | Hyperparameters, base rate, system identity | Small (≤ 0.001 in the report) |
+| S2: new systems on seen benchmarks | New subjects arrive on old benchmarks | Question difficulty, benchmark level | Large (question oracle .133 against LfHL ≈ .20) |
+
+S1 is the competition setting. S2 is outside the competition, but it is a
+realistic case: a new model is released and is evaluated on old benchmarks.
+
+## 5. Protocol
+
+- **Prequential evaluation (test, then train).** Score benchmark t with the
+  model from benchmarks 1 to t−1. Then update the model with benchmark t.
+- **Stream order.** Chronological by `benchmarks.parquet.release_date`. Also use
+  seeded random orders to measure the effect of order.
+- **Units.** Family-grouped, as in section 2.2.
+- **Pairs.** The same selection as `scripts/run_eval.py`: the first 20 pairs by
+  subject id, at most 200 evaluation questions per pair.
+
+## 6. Metrics
+
+- Stream-average ALC (prequential).
+- Forward-transfer curve: held-out ALC against the number of benchmarks seen.
+- Backward transfer (BWT) on old benchmarks (S2).
+- Memory size and update time for each step.
+
+Two references:
+
+- **Static LfHL.** Fitted one time on all development benchmarks.
+- **Refit LfHL.** Refitted from zero on benchmarks 1 to t.
+
+Compare models with paired differences, a 95% bootstrap interval over
+benchmarks, and the number of folds or seeds that improve, as in the report.
+
+## 7. Directions
+
+| Id | Direction | Hypothesis | Expected gain | Status |
+|---|---|---|---|---|
+| A | Online empirical Bayes | A sequential update of (ℓ, τ, σ, ρ, ω) after each benchmark matches the grid fit and follows drift | Small; sets up the protocol | Not started |
+| B | Test-time adaptation in one run | The `labeled` list contains other benchmarks of the same run. They can set the base level ℓ, which replaces the hand-set 0.35 | Small to medium on shifted data | Not started |
+| C | Persistent memory | Memories of system ability (by recovered identity), question shifts and family priors give better priors than N(0, ·) | Small in S1, large in S2 | Not started |
+| D | Continual meta-learned predictor | A neural process or set transformer, trained as a residual on LfHL with replay or EWC | Unknown; risk that it only copies LfHL | Not started |
+| E | Acquisition bandit | A policy that buys questions other systems also buy makes question shifts active more often | Small to medium with pooling | Not started |
+
+## 8. Code layout
+
+```
+src/paiec/cl/            CL subpackage. It imports from paiec. paiec never imports it.
+  holdout.py             make, load and verify the held-out test
+  contracts.py           ContinualLearner protocol (predict, observe, snapshot)
+  streams.py             ordered benchmark streams and S2 subject splits
+  protocol.py            prequential driver
+  metrics.py             stream ALC, forward transfer, BWT
+  registry.py            learner name to factory
+  learners/              one file for each direction (static, online_hyper, ...)
+scripts/cl/              command-line tools (make_holdout.py, run_stream.py)
+configs/cl/              frozen held-out test and stream configurations
+tests/cl/                tests for the CL subpackage
+runs/cl/                 run output (not in git)
+```
+
+Reuse the existing harness. Do not copy it:
+
+- Scoring: `paiec.evaluate.evaluate`, `score_pair`, `make_pools`.
+- Data: `paiec.pairs.choose_pairs`, `paiec.schema.load_benchmark`,
+  `training_benchmarks`.
+- Folds and families: `paiec.folds.grouped_benchmark_folds`,
+  `load_benchmark_groups`.
+- Model: `paiec.pooled_offset.PooledOffset`, `paiec.pooling.PoolPosterior` and
+  `PoolPrior`, `paiec.update.laplace_posterior`.
+
+## 9. Conventions
+
+- Do not change `src/paiec/*.py`, `submission/`, `artifacts/` or `report/`. If
+  a hook is necessary, keep it small and backward-compatible, and make sure
+  that all existing tests pass.
+- A learner keeps all of its state on the instance. It sees benchmark t only
+  after it is scored on t. A test checks this.
+- Each run writes `config.json` (git commit, stream configuration, seeds) next
+  to its results.
+- Each row of the experiment log points to a run folder.
+- Make one commit for each step. The author reviews each commit.
+
+## 10. Experiment log
+
+| Date | Branch / commit | Command | Run folder | Result | Verdict |
+|---|---|---|---|---|---|
+| | | | | | |

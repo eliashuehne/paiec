@@ -70,3 +70,8 @@ python scripts/lift/run_lift.py --features runs/features/items.parquet --columns
 
 Subject features (identity, release date, size, family, provider) and the
 release-date estimates, with their results, are in [docs/subjects.md](docs/subjects.md).
+
+## Continual learning (class project)
+
+Continual-learning extensions of LfHL, with a chronological held-out test, are
+on branch `cl/main` and described in [docs/cl.md](docs/cl.md).
