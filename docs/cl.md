@@ -73,8 +73,48 @@ is tested on the future.
 
 ### 2.4 Composition
 
-The composition of the held-out test, compared with development, is added
-here when the file is frozen (commit C3).
+Make or check the file with these commands:
+
+```bash
+python scripts/cl/make_holdout.py            # writes configs/cl/holdout.json (about 40 s)
+python scripts/cl/make_holdout.py --check    # rebuilds and compares, writes nothing
+```
+
+The frozen file has SHA-256 `60088a8b799a…`. Of the 160 eligible
+benchmarks, 142 have scoreable pairs. The other 18 have no scoreable pair. They
+stay in development and have no effect on the result.
+
+| | Benchmarks | Pairs | Mean accuracy | Release dates |
+|---|---|---|---|---|
+| S1 sealed | 31 of 142 (21.8%) | 448 of 1,720 (26.0%) | 0.546 | 2025-07-01 to 2026-06-01 |
+| Development | 111 | 1,272 | 0.509 | 2016-03-01 to 2026-04-01 (6 undated) |
+
+- **S1 cutoff:** 2025-07-01. The total of 1,720 pairs is the same as in the
+  report.
+- **S2 cutoff:** 2025-02-27. 136 of 671 dated development pairs (20.3%) in 27
+  benchmarks are sealed. Exclude these pairs from all development work.
+- **Known exception:** `ikp` (2026-04) stays in development because its family
+  (`adaptivestep_family`) has an older member. This is correct: the family
+  rule prevents leakage through shared questions.
+
+Known shift between sealed and development benchmarks (share of benchmarks
+with each domain tag):
+
+| Domain | Development | Sealed |
+|---|---|---|
+| reasoning | 0.29 | 0.45 |
+| education | 0.00 | 0.23 |
+| agents_and_tool_use | 0.12 | 0.19 |
+| science | 0.04 | 0.16 |
+| mathematics | 0.08 | 0.13 |
+| knowledge | 0.15 | 0.10 |
+| safety | 0.14 | 0.10 |
+
+The sealed benchmarks are newer and contain more reasoning, education and
+agent benchmarks. Their mean accuracy is higher. This shift is real, and it is
+similar to the shift between public and platform data in the report. A CL
+method that adapts to it (direction B) has an advantage, and that is correct.
+Do not change the held-out test to remove the shift.
 
 ## 3. Baseline to beat
 

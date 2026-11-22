@@ -50,6 +50,11 @@ def parse_date(value) -> pd.Timestamp | None:
     return None if pd.isna(parsed) else pd.Timestamp(parsed).normalize()
 
 
+def _known(date) -> bool:
+    """True for a real date; None and NaT (what pandas stores for a missing date) are unknown."""
+    return date is not None and not pd.isna(date)
+
+
 def benchmark_units(benchmarks: Iterable[str], groups: Iterable[Iterable[str]] = ()) -> dict[str, list[str]]:
     """Map a unit name to its member benchmarks; a group's name is its first member.
 
@@ -74,7 +79,7 @@ def unit_dates(units: Mapping[str, Sequence[str]], dates: Mapping[str, pd.Timest
     """Date each unit by its earliest dated member; undated units map to None."""
     result = {}
     for unit, members in units.items():
-        known = [dates[name] for name in members if dates.get(name) is not None]
+        known = [dates[name] for name in members if _known(dates.get(name))]
         result[unit] = min(known) if known else None
     return result
 
@@ -129,7 +134,7 @@ def select_sealed_subjects(
     """
     if not 0 < fraction < 1:
         raise ValueError("fraction must be in (0, 1)")
-    dated = sorted(((date, pair) for pair, date in pair_dates.items() if date is not None), reverse=True)
+    dated = sorted(((date, pair) for pair, date in pair_dates.items() if _known(date)), reverse=True)
     if not dated:
         raise ValueError("no dated pairs to seal")
     needed = fraction * len(dated)
@@ -302,9 +307,9 @@ def build_holdout(
 
     sealed_set = set(sealed)
     development = sorted(set(benchmarks) - sealed_set)
-    undated = sorted(name for name in development if dates.get(name) is None)
+    undated = sorted(name for name in development if not _known(dates.get(name)))
     pair_dates = {
-        (name, subject): date
+        (name, subject): (date if _known(date) else None)
         for name in development
         for subject, date in zip(pairs[name]["subject_id"], pairs[name]["release_date"])
     }
@@ -315,6 +320,7 @@ def build_holdout(
     n_pairs = int(meta["pairs"].sum())
     summary = {
         "benchmarks": len(benchmarks),
+        "scored_benchmarks": len(scored),
         "sealed_benchmarks": len(sealed),
         "pairs": n_pairs,
         "sealed_pairs": int(meta.loc[sealed, "pairs"].sum()),

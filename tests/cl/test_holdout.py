@@ -92,6 +92,19 @@ def test_undated_benchmarks_stay_in_development():
     assert "b9" not in sealed
 
 
+def test_nat_counts_as_undated():
+    # A missing date stored in a DataFrame column comes back as NaT, not None.
+    names, dates, pairs = _ten_benchmarks()
+    frame_dates = pd.Series({**dates, "b9": None}).to_dict()
+    assert pd.isna(frame_dates["b9"]) and frame_dates["b9"] is not None
+    sealed, _ = select_sealed_units(benchmark_units(names), frame_dates, pairs, 0.2)
+    assert sealed == ["b7", "b8"]
+    pair_dates = {("a", f"s{i}"): D(f"2024-01-{i + 1:02d}") for i in range(5)}
+    pair_dates[("a", "nat")] = pd.NaT
+    subjects, _ = select_sealed_subjects(pair_dates, 0.2)
+    assert subjects == {"a": ["s4"]}
+
+
 def test_selection_is_deterministic_under_input_order():
     names, dates, pairs = _ten_benchmarks()
     first = select_sealed_units(benchmark_units(names), dates, pairs, 0.3)
