@@ -5,7 +5,7 @@ description = "Offline Brier-ALC harness and predictors for the PAIEC competitio
 requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.26",
-    "pandas>=2.2",
+    "pandas>=2.2,<3",  # pandas 3 reads missing strings as NaN, which breaks groups.parse_tags
     "pyarrow>=15",
     "lightgbm>=4.3",
 ]

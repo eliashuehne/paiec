@@ -64,7 +64,19 @@ is tested on the future.
 
 ### 2.3 Rules for use
 
-- Do all tuning and model selection on development benchmarks only.
+- Do all tuning and model selection on development benchmarks only. Use the
+  development view for this: it is a copy of the data without the sealed
+  benchmarks and pairs, so a development run cannot read them.
+
+  ```bash
+  python scripts/cl/make_dev_view.py        # payload/cl/dev/data (symlinks, about 2 s)
+  python scripts/run_eval.py --data payload/cl/dev/data --predictors pooled_offset
+  ```
+
+  The view has its own feature cache (`payload/cl/dev/cache`). Do not put a
+  view directly in `payload/`: it would then share `payload/cache` with the
+  full data. For Google Drive or Colab, use `--copy --root <folder>`, because
+  Drive does not keep symlinks.
 - Score the held-out test only with `--final`. Each final run is recorded in
   `runs/cl/final_log.jsonl`.
 - Score the held-out test in platform conditions: pools of M = 1, 2, 5 and all
