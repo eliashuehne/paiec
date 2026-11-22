@@ -23,6 +23,7 @@ full data would silently reuse features built from sealed subjects.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -171,4 +172,35 @@ def audit_view(view: DevView, holdout: Holdout) -> dict:
     }
 
 
-__all__ = ["DEFAULT_VIEW", "DevView", "StaleViewError", "audit_view", "build_view", "cache_dir", "load_view"]
+def subset_view(view: DevView, benchmarks) -> Path:
+    """A data root with only ``benchmarks`` of the view; returns its ``data`` folder.
+
+    Benchmarks are directory symlinks into the view. The subset's ``cache`` is a
+    symlink to the view's cache: a benchmark's cached features depend only on
+    its own tables, which are the same files. Subsets are reused by content.
+    """
+    names = sorted(set(benchmarks))
+    missing = [name for name in names if not (view.data / name).is_dir()]
+    if missing:
+        raise ValueError(f"not in the development view: {missing[:5]}")
+    digest = hashlib.sha256("\n".join(names).encode()).hexdigest()[:16]
+    root = view.root / "subsets" / digest
+    data = root / "data"
+    if not (data / "manifest.json").is_file():
+        staging = root.with_name(f"{digest}.tmp{os.getpid()}")
+        if staging.exists():
+            shutil.rmtree(staging)
+        (staging / "data").mkdir(parents=True)
+        for name in names:
+            (staging / "data" / name).symlink_to((view.data / name).resolve(), target_is_directory=True)
+        manifest = {**view.manifest, "benchmarks": names, "subset_of": str(view.data)}
+        (staging / "data" / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        (staging / "cache").symlink_to(view.cache.resolve(), target_is_directory=True)
+        if root.exists():
+            shutil.rmtree(root)
+        staging.rename(root)
+    return data
+
+
+__all__ = ["DEFAULT_VIEW", "DevView", "StaleViewError", "audit_view", "build_view", "cache_dir", "load_view",
+           "subset_view"]

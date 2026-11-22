@@ -174,13 +174,57 @@ realistic case: a new model is released and is evaluated on old benchmarks.
 
 ## 5. Protocol
 
-- **Prequential evaluation (test, then train).** Score benchmark t with the
-  model from benchmarks 1 to t−1. Then update the model with benchmark t.
-- **Stream order.** Chronological by `benchmarks.parquet.release_date`. Also use
-  seeded random orders to measure the effect of order.
-- **Units.** Family-grouped, as in section 2.2.
-- **Pairs.** The same selection as `scripts/run_eval.py`: the first 20 pairs by
-  subject id, at most 200 evaluation questions per pair.
+### 5.1 The CL problem
+
+LfHL learns at two time scales. The CL work adds a third.
+
+| Time scale | What arrives | What is learned | LfHL | CL work |
+|---|---|---|---|---|
+| In one pair | Revealed labels, budgets 1 to 31 | Pair, tag and question shifts | Laplace posterior | No change |
+| In one run | One `labeled` list for several benchmarks | Base level ℓ, spread τ | Fixed | Direction B |
+| Across benchmarks | A stream of benchmarks (tasks) | Hyperparameters, priors, memories | Grid search, one time | Directions A, C |
+
+One task is one benchmark. The output is always P(correct). The input
+distribution changes from task to task. This is domain-incremental learning
+with drift over time.
+
+### 5.2 Prequential stream
+
+1. The stream contains the development benchmarks with scoreable pairs. A
+   family is one unit and stays together.
+2. **Order.** Chronological by the date of the unit (section 2.2). Seeded random
+   orders measure the effect of the order.
+3. **Warm-up.** The oldest units (25% of the benchmarks by default) and all
+   undated units are the warm-up. Each learner starts with one offline fit on
+   the warm-up (`start`). The warm-up is not scored.
+4. **Steps.** For each later benchmark t, in order:
+   1. Score t with the current state of the learner (prequential score).
+   2. Call `observe(t)`.
+5. **End scores (optional).** After the last step, score all stream benchmarks
+   again. The end score minus the prequential score shows what later learning
+   added or removed.
+6. **Pairs.** The same selection as `scripts/run_eval.py`: the first 20 pairs
+   by subject id, at most 200 evaluation questions per pair. Pool sizes M = 1
+   and 2 by default.
+
+All learners in one run see the same stream, so their scores pair up.
+
+### 5.3 Memory rule
+
+The memory rule defines CL. Each learner declares one memory class:
+
+| Class | What the learner can keep between benchmarks | Learners |
+|---|---|---|
+| `parameters` | Its parameters and sufficient statistics. No raw data | A, B, Frozen LfHL |
+| `memory` | Compact memories (posterior mean and variance for each system, question and family). Report the size | C |
+| `replay` | A fixed-size buffer of raw examples. Report the size | D (later) |
+| `all` | All past data | Refit LfHL only (the reference) |
+
+The protocol enforces the rule. `observe` receives a data folder that contains
+only benchmark t. Only a learner with class `all` also receives a folder with
+all the benchmarks seen so far. These folders are symlink views of the
+development view under `payload/cl/dev/subsets/`, and they share its feature
+cache. Each learner reports its state size at each step.
 
 ## 6. Metrics
 
@@ -191,8 +235,15 @@ realistic case: a new model is released and is evaluated on old benchmarks.
 
 Two references:
 
-- **Static LfHL.** Fitted one time on all development benchmarks.
-- **Refit LfHL.** Refitted from zero on benchmarks 1 to t.
+- **Frozen LfHL** (memory class `parameters`). Fitted one time on the warm-up,
+  then never changed. This is the lower bound: no plasticity.
+- **Refit LfHL** (memory class `all`). Refitted from zero on the warm-up and
+  benchmarks 1 to t, every k steps. This is the offline upper reference. It is
+  not a CL method, because it keeps all past data.
+
+A CL learner is good if it reaches Refit LfHL at a lower cost, or if it beats
+it because it follows the drift. Refit LfHL gives equal weight to old and new
+benchmarks.
 
 Compare models with paired differences, a 95% bootstrap interval over
 benchmarks, and the number of folds or seeds that improve, as in the report.

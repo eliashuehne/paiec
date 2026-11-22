@@ -50,7 +50,7 @@ def parse_date(value) -> pd.Timestamp | None:
     return None if pd.isna(parsed) else pd.Timestamp(parsed).normalize()
 
 
-def _known(date) -> bool:
+def known_date(date) -> bool:
     """True for a real date; None and NaT (what pandas stores for a missing date) are unknown."""
     return date is not None and not pd.isna(date)
 
@@ -79,7 +79,7 @@ def unit_dates(units: Mapping[str, Sequence[str]], dates: Mapping[str, pd.Timest
     """Date each unit by its earliest dated member; undated units map to None."""
     result = {}
     for unit, members in units.items():
-        known = [dates[name] for name in members if _known(dates.get(name))]
+        known = [dates[name] for name in members if known_date(dates.get(name))]
         result[unit] = min(known) if known else None
     return result
 
@@ -134,7 +134,7 @@ def select_sealed_subjects(
     """
     if not 0 < fraction < 1:
         raise ValueError("fraction must be in (0, 1)")
-    dated = sorted(((date, pair) for pair, date in pair_dates.items() if _known(date)), reverse=True)
+    dated = sorted(((date, pair) for pair, date in pair_dates.items() if known_date(date)), reverse=True)
     if not dated:
         raise ValueError("no dated pairs to seal")
     needed = fraction * len(dated)
@@ -307,9 +307,9 @@ def build_holdout(
 
     sealed_set = set(sealed)
     development = sorted(set(benchmarks) - sealed_set)
-    undated = sorted(name for name in development if not _known(dates.get(name)))
+    undated = sorted(name for name in development if not known_date(dates.get(name)))
     pair_dates = {
-        (name, subject): (date if _known(date) else None)
+        (name, subject): (date if known_date(date) else None)
         for name in development
         for subject, date in zip(pairs[name]["subject_id"], pairs[name]["release_date"])
     }
