@@ -131,8 +131,32 @@ Do not change the held-out test to remove the shift.
 ## 3. Baseline to beat
 
 The baseline is LfHL and its `start035` variant, refit on development
-benchmarks only and scored one time on the held-out test. The values are added
-here after the re-baseline.
+benchmarks only and scored one time on the held-out test (run
+`runs/cl/final/20261122-110708_lfhl_baseline`, commit `e3ed39d`).
+
+| ALC (B0) | M = 1 | M = 2 | M = 5 | M = all |
+|---|---|---|---|---|
+| S1, LfHL | **.2214** (.2676) | **.2173** | **.2121** | **.2047** |
+| S1, LfHL start 0.35 | .2244 (.2800) | .2199 | .2142 | .2066 |
+| S2, LfHL | **.1884** (.2170) | **.1857** | **.1831** | **.1809** |
+| S2, LfHL start 0.35 | .2057 (.2853) | .1993 | .1938 | .1907 |
+
+S1 has 448 pairs on 31 benchmarks. S2 has 136 pairs on 27 benchmarks. The
+main value to beat is **S1, LfHL, M = 2: .2173**.
+
+Findings:
+
+- On S1, the budget-0 Brier score (.2676) is worse than a constant 0.5
+  (.2500). The fitted start is too low for the newer benchmarks, which have a
+  higher accuracy (section 2.4). Direction B targets this error.
+- The start of 0.35 makes the result worse on both scenarios. On the platform
+  the shift went down; on this held-out test it goes up. A fixed start cannot
+  correct a shift whose direction is unknown.
+- On S1, pooling gives more than in development (−.0041, −.0093, −.0167 for
+  M = 2, 5, all).
+- S2 is easier at budget 0 (.2170), because LfHL was fitted on the same
+  benchmarks with older systems. Its text prior saw those questions. Direction
+  C must be compared with this value, not with S1.
 
 For context only, Table 1 of the report gives these cross-validated ALC values
 on all 160 benchmarks: M = 1 .2096, M = 2 .2067, M = 5 .2026, M ≤ 20 .1968.
@@ -227,3 +251,4 @@ Reuse the existing harness. Do not copy it:
 | Date | Branch / commit | Command | Run folder | Result | Verdict |
 |---|---|---|---|---|---|
 | 2026-11-22 | `cl/main`, C4a view | `run_eval.py --data payload/cl/dev/data --predictors pooled_offset --pool-sizes 1 2 5 all` | `runs/20261122-110443` | Dev 5-fold CV, 129 benchmarks, 1,195 pairs. ALC M=1 .2069, M=2 .2045, M=5 .2007, all .1956. Pooling gain −.0024 / −.0062 / −.0113 (report: −.0029 / −.0070 / −.0128); better in 5 of 5 folds at every M | Sanity check passed: the view and the harness reproduce the report's pattern |
+| 2026-11-22 | `cl/main`, `e3ed39d` | `score_holdout.py --final --note "dev-only LfHL baseline"` | `runs/cl/final/20261122-110708_lfhl_baseline` | Final look 1. S1 ALC .2214 / .2173 / .2121 / .2047 (M = 1, 2, 5, all); S2 .1884 / .1857 / .1831 / .1809. S1 B0 .2676, worse than 0.5. Start 0.35 worse everywhere | Baseline set (section 3) |
