@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 
-from .learners import FrozenLfHL, RefitLfHL, RunAdaptiveLfHL
+from .learners import DriftLfHL, FrozenLfHL, RefitLfHL, RunAdaptiveLfHL
 
 REGISTRY: dict[str, Callable[..., object]] = {
     "frozen_lfhl": FrozenLfHL,
     "refit_lfhl": RefitLfHL,
-    "run_adaptive": RunAdaptiveLfHL,
+    "run_adaptive": RunAdaptiveLfHL,                      # B
+    "drift_lfhl": DriftLfHL,                              # A (kappa = 0)
+    "drift_run_lfhl": partial(DriftLfHL, kappa=None),     # A + B (kappa learned)
 }
 
 

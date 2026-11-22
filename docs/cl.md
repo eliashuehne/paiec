@@ -259,8 +259,8 @@ benchmarks, and the number of folds or seeds that improve, as in the report.
 
 | Id | Direction | Hypothesis | Expected gain | Status |
 |---|---|---|---|---|
-| A | Online empirical Bayes | A sequential update of (ℓ, τ, σ, ρ, ω) after each benchmark matches the grid fit and follows drift | Small; sets up the protocol | Not started |
-| B | Test-time adaptation in one run | The `labeled` list contains other benchmarks of the same run. They can set the base level ℓ, which replaces the hand-set 0.35 | Small to medium on shifted data, from budget 1 only | In progress (7.1) |
+| A | Online empirical Bayes | A sequential update of the starting level ℓ (Kalman bank) follows the drift and gets the budget-0 gain of Refit LfHL without keeping data | Up to Refit's −.0016 | Dev result: −.0012 alone, −.0015 with B (section 10) |
+| B | Test-time adaptation in one run | The `labeled` list contains other benchmarks of the same run. They can set the base level ℓ, which replaces the hand-set 0.35 | Small to medium on shifted data, from budget 1 only | Dev result: −.0004 alone, −.0002 on top of A (section 10) |
 | C | Persistent memory | Memories of system ability (by recovered identity), question shifts and family priors give better priors than N(0, ·) | Small in S1, large in S2 | Not started |
 | D | Continual meta-learned predictor | A neural process or set transformer, trained as a residual on LfHL with replay or EWC | Unknown; risk that it only copies LfHL | Not started |
 | E | Acquisition bandit | A policy that buys questions other systems also buy makes question shifts active more often | Small to medium with pooling | Not started |
@@ -291,6 +291,30 @@ the mean start logit). κ² is a discounted mean of d_t · d_(t−1) (factor 0.9
 with a prior of κ0 = 0.25 worth 5 observations. The warm-up benchmarks, in date
 order, give the first updates. The learner keeps 5 numbers (memory class
 `parameters`). Use `--kappa <value>` to fix κ instead.
+
+### 7.2 Direction A: drift of the starting level (`learners/drift.py`)
+
+Refit LfHL improves mainly at budget 0, because its fitted level follows the
+drift of the benchmarks (section 10). Learner `drift_lfhl` gets this without
+keeping data. It adds a shift δ to every start and tracks δ along the stream:
+
+δ_t = δ_(t−1) + w,  w ~ N(0, q)  (random walk)
+d_b = δ_t + e_b,  e_b ~ N(0, R_b)  (one observed benchmark)
+
+- d_b is the deviation of benchmark b, as in 7.1.
+- R_b comes from the LfHL fit: ρτ² + (1 − ρ)τ² / (number of pairs).
+- q is not known. A bank of Kalman filters runs, one for each q in
+  {0, 0.003, 0.01, 0.03, 0.1, 0.3}. The weight of each filter follows its
+  discounted predictive likelihood (factor 0.98).
+- The prediction uses the mixture of the filters, one step ahead (mean, and
+  variance plus q). The variance is added to the predictive variance.
+- The warm-up benchmarks, in date order, give the first updates.
+- Each filter keeps 3 numbers (memory class `parameters`).
+- Without updates, the prediction is exactly the LfHL prediction (a test
+  checks this). Unlike B, A changes the budget-0 predictions.
+
+**A + B (`drift_run_lfhl`).** The run shift of B is added on top of δ. The
+messages of B are relative to δ, and κ is learned from the residuals d_b − δ.
 
 ## 8. Code layout
 
@@ -337,3 +361,6 @@ Reuse the existing harness. Do not copy it:
 |---|---|---|---|---|---|
 | 2026-11-22 | `cl/main`, C4a view | `run_eval.py --data payload/cl/dev/data --predictors pooled_offset --pool-sizes 1 2 5 all` | `runs/20261122-110443` | Dev 5-fold CV, 129 benchmarks, 1,195 pairs. ALC M=1 .2069, M=2 .2045, M=5 .2007, all .1956. Pooling gain −.0024 / −.0062 / −.0113 (report: −.0029 / −.0070 / −.0128); better in 5 of 5 folds at every M | Sanity check passed: the view and the harness reproduce the report's pattern |
 | 2026-11-22 | `cl/main`, `e3ed39d` | `score_holdout.py --final --note "dev-only LfHL baseline"` | `runs/cl/final/20261122-110708_lfhl_baseline` | Final look 1. S1 ALC .2214 / .2173 / .2121 / .2047 (M = 1, 2, 5, all); S2 .1884 / .1857 / .1831 / .1809. S1 B0 .2676, worse than 0.5. Start 0.35 worse everywhere | Baseline set (section 3) |
+| 2026-11-22 | `cl/main`, C5 (uncommitted at start) | `run_stream.py --learners frozen_lfhl refit_lfhl --end-scores` | `runs/cl/streams/20261122-113350_chronological_frozen_lfhl_refit_lfhl` | Same stream. Refit (every 10) − Frozen: −.0016 [−.0031, −.0003] (M = 1, better on 45/81), −.0013 [−.0025, −.0002] (M = 2, 44/81). Gain mostly at B0 (−.0067) and B1 (−.0030). By thirds of the stream: −.0012, −.0000, −.0042. Refitted ℓ moves from +0.2 (warm-up) to −0.2 (end); τ from 1.78 to 1.58. Cost: 2,039 s of refits against 73 s. End − prequential for Refit: −.0139 (in-sample: it was refitted on those benchmarks) | LfHL does improve with more benchmarks, mainly through its starting level. The drift is not monotonic (dev gets harder, the held-out test is easier). Target for A: reach the B0 gain without keeping the data |
+| 2026-11-22 | `cl/main`, C5 + B (uncommitted) | `run_stream.py --learners frozen_lfhl run_adaptive --run-size 5 --end-scores` | `runs/cl/streams/20261122-115423_chronological_r5_frozen_lfhl_run_adaptive` | Dev stream: 29 warm-up, 81 steps, 807 pairs. Frozen .2117 / .2094 (M = 1, 2). B − Frozen: −.0004 [−.0007, −.0001] (M = 1, better on 54/81 benchmarks), −.0003 [−.0006, −.0001] (M = 2, 51/81). Gain at budgets 1 and 3 (−.0009, −.0007 at M = 1), zero at 31. Learned κ: mean 0.59, range 0–0.81. B0 is .2523 for both, worse than 0.5 | B helps a little; the interval excludes 0. B0 error remains (a job for A) |
+| 2026-11-22 | `cl/main`, A (uncommitted) | `run_stream.py --learners frozen_lfhl drift_lfhl drift_run_lfhl --run-size 5 --end-scores` | `runs/cl/streams/20261122-122554_chronological_r5_frozen_lfhl_drift_lfhl_drift_run_lfhl` | Same stream. A − Frozen: −.0012 [−.0022, −.0004] (M = 1, 51/81), −.0010 [−.0017, −.0003] (M = 2). A + B − Frozen: −.0015 [−.0023, −.0007] (M = 1, 52/81), −.0012 [−.0018, −.0006] (M = 2). A + B − A: −.0002 [−.0004, −.0000] (M = 2). B0: −.0052 for both. Tracked δ: +0.44 (step 7), −0.48 (step 39), −0.35 (end). Cost: about 50 s of updates for the whole stream (Refit: 2,039 s) | A + B matches Refit LfHL (−.0016) with a narrower interval, at 2.5% of its update cost and without past data. A gives most of the gain; B adds a little on top |

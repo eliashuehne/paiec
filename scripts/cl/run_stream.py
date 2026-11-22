@@ -55,6 +55,8 @@ def main():
     print(f"stream: {len(stream.warmup)} warm-up benchmarks, {len(stream.steps)} steps ({stream.order})")
 
     options = {"refit_lfhl": {"refit_every": args.refit_every}, "run_adaptive": {"kappa": args.kappa}}
+    if args.kappa is not None:
+        options["drift_run_lfhl"] = {"kappa": args.kappa}
     learners = {name: build(name, **options.get(name, {})) for name in args.learners}
     name = args.name or (f"{args.order}{args.seed if args.order == 'random' else ''}_r{args.run_size}_"
                          f"{'_'.join(args.learners)}")

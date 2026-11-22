@@ -36,7 +36,7 @@ import numpy as np
 from paiec.groups import parse_tags
 from paiec.pairs import choose_pairs
 from paiec.pooled_offset import item_key, subject_key
-from paiec.pooling import PoolPosterior
+from paiec.pooling import PoolPosterior, PoolPrior
 from paiec.schema import load_benchmark
 from paiec.update import predictive
 
@@ -86,6 +86,7 @@ class RunAdaptiveLfHL(FrozenLfHL):
     covariance_weight: float = field(default=0.0, init=False)
     previous: float | None = field(default=None, init=False)
     updates: int = field(default=0, init=False)
+    last_pairs: int = field(default=0, init=False)
     _run: dict = field(default_factory=dict, init=False, repr=False)
 
     # --- the run shift at prediction time ------------------------------------
@@ -98,39 +99,56 @@ class RunAdaptiveLfHL(FrozenLfHL):
             self.prior_weight + self.covariance_weight)
         return math.sqrt(max(variance, 0.0))
 
-    def _messages(self, labeled) -> dict:
+    def offset(self) -> tuple[float, float]:
+        """Mean and variance of a shift applied to every start (0 here; direction A tracks one)."""
+        return 0.0, 0.0
+
+    def _ensure_run(self, labeled) -> dict:
         key = (id(labeled), len(labeled or ()))
         if self._run.get("key") != key:
-            benchmarks = sorted({e.get("benchmark_id") for (_, e), _ in labeled or ()})
-            messages = {}
-            for benchmark in benchmarks:
-                message = level_message(self.model._pool(benchmark, labeled))
-                if message is not None:
-                    messages[benchmark] = message
-            self._run = {"key": key, "labeled": labeled, "messages": messages, "posteriors": {}}
-        return self._run["messages"]
+            self._run = {"key": key, "labeled": labeled, "messages": None, "posteriors": {}}
+        return self._run
 
-    def _shifted(self, benchmark, labeled, shift: float) -> PoolPosterior:
-        posteriors = self._run["posteriors"]
-        if benchmark not in posteriors:
+    def _posterior(self, benchmark, labeled, shift: float) -> PoolPosterior:
+        """LfHL's posterior of one benchmark with every start shifted by ``shift``."""
+        if shift == 0.0:
+            return self.model._pool(benchmark, labeled)  # identical arithmetic, already cached
+        posteriors = self._ensure_run(labeled)["posteriors"]
+        if (benchmark, shift) not in posteriors:
             model = self.model
             examples = [(s, e, int(y)) for (s, e), y in labeled or () if e.get("benchmark_id") == benchmark]
-            posteriors[benchmark] = PoolPosterior.fit(
+            posteriors[benchmark, shift] = PoolPosterior.fit(
                 [model._logit(s, e) + shift for s, e, _ in examples],
                 [subject_key(s) for s, _, _ in examples],
                 [parse_tags(e.get("item_features", "")) for _, e, _ in examples],
                 [item_key(e) for _, e, _ in examples],
                 [y for _, _, y in examples],
-                model._pool(benchmark, labeled).prior,
+                PoolPrior(model.tau, model.share, model.sigma, model.item_sigma),
             )
-        return posteriors[benchmark]
+        return posteriors[benchmark, shift]
+
+    def _messages(self, labeled, base: float) -> dict:
+        """Each benchmark's message about the run shift, relative to the common shift ``base``."""
+        run = self._ensure_run(labeled)
+        if run["messages"] is None:
+            benchmarks = sorted({e.get("benchmark_id") for (_, e), _ in labeled or ()})
+            messages = {}
+            if self.current_kappa > 0:
+                for benchmark in benchmarks:
+                    message = level_message(self._posterior(benchmark, labeled, base))
+                    if message is not None:
+                        messages[benchmark] = message
+            run["messages"] = messages
+        return run["messages"]
 
     def __call__(self, subject, item, labeled) -> float:
         benchmark = item.get("benchmark_id")
-        shift, shift_variance = run_shift(self._messages(labeled), benchmark, self.current_kappa)
-        if shift_variance == 0.0:
+        base, base_variance = self.offset()
+        run, run_variance = run_shift(self._messages(labeled, base), benchmark, self.current_kappa)
+        shift, shift_variance = base + run, base_variance + run_variance
+        if shift == 0.0 and shift_variance == 0.0:
             return self.model(subject, item, labeled)
-        posterior = self._shifted(benchmark, labeled, shift)
+        posterior = self._posterior(benchmark, labeled, shift)
         columns, variance = posterior.columns(subject_key(subject), parse_tags(item.get("item_features", "")))
         mean = self.model._logit(subject, item) + shift + float(posterior.mean[columns].sum())
         variance += float(posterior.covariance[np.ix_(columns, columns)].sum()) + shift_variance
@@ -146,6 +164,7 @@ class RunAdaptiveLfHL(FrozenLfHL):
     def deviation(self, data_root, benchmark: str) -> float | None:
         """Logit of the pairs' accuracy minus their mean start logit (first 20 pairs, as scored)."""
         pairs = choose_pairs(load_benchmark(data_root, benchmark), max_subjects=20)
+        self.last_pairs = len(pairs)
         values = []
         for pair in pairs:
             accuracy = float(np.clip(pair.responses["label"].mean(), 0.02, 0.98))
@@ -163,21 +182,30 @@ class RunAdaptiveLfHL(FrozenLfHL):
             self.updates += 1
         self.previous = deviation
 
+    @property
+    def needs_deviations(self) -> bool:
+        return self.kappa is None
+
+    def learn(self, deviation: float | None) -> None:
+        """Use one observed benchmark's deviation (subclasses add their own state)."""
+        if self.kappa is None:
+            self.update(deviation)
+
     def start(self, warmup: TaskData) -> None:
         super().start(warmup)
-        if self.kappa is None:
+        if self.needs_deviations:
             from ..holdout import known_date, read_benchmark_meta
 
             dates = read_benchmark_meta(warmup.data_root, warmup.benchmarks)["release_date"]
             ordered = sorted((date, name) for name, date in dates.items() if known_date(date))
             for _, name in ordered:
-                self.update(self.deviation(warmup.data_root, name))
+                self.learn(self.deviation(warmup.data_root, name))
 
     def observe(self, task: TaskData, history: TaskData | None) -> None:
         self._run = {}
-        if self.kappa is None:
+        if self.needs_deviations:
             for benchmark in task.benchmarks:
-                self.update(self.deviation(task.data_root, benchmark))
+                self.learn(self.deviation(task.data_root, benchmark))
 
     def state(self) -> dict:
         state = model_state(self.model)
