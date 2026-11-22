@@ -226,4 +226,4 @@ Reuse the existing harness. Do not copy it:
 
 | Date | Branch / commit | Command | Run folder | Result | Verdict |
 |---|---|---|---|---|---|
-| | | | | | |
+| 2026-11-22 | `cl/main`, C4a view | `run_eval.py --data payload/cl/dev/data --predictors pooled_offset --pool-sizes 1 2 5 all` | `runs/20261122-110443` | Dev 5-fold CV, 129 benchmarks, 1,195 pairs. ALC M=1 .2069, M=2 .2045, M=5 .2007, all .1956. Pooling gain −.0024 / −.0062 / −.0113 (report: −.0029 / −.0070 / −.0128); better in 5 of 5 folds at every M | Sanity check passed: the view and the harness reproduce the report's pattern |
