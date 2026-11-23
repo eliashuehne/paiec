@@ -14,7 +14,7 @@ from paiec.cl.dataview import build_view, subset_view
 from paiec.cl.holdout import Holdout
 from paiec.cl.learners import FrozenLfHL, MemoryLfHL
 from paiec.cl.learners.drift import KalmanBank
-from paiec.cl.learners.memory import informed_prior, remember
+from paiec.cl.learners.memory import BenchmarkMemory, compress, informed_prior, keep_top, remember
 from paiec.cl.metrics import pair_alc
 from paiec.cl.s2 import build_s2_view, load_s2_view, memory_effects, run_s2_stream, s2_split
 from paiec.cl.streams import Stream
@@ -133,3 +133,68 @@ def test_s2_stream_phases_and_memory_gain(s2_setup):
     assert abs(effects.loc["memory", "bwt"]) < 1e-9  # no budget: nothing is forgotten
     steps = pd.read_csv(run_dir / "steps.csv")
     assert steps.loc[steps["learner"] == "memory", "memory_benchmarks"].iloc[-1] == 5
+
+
+def _toy(shifts, level=0.5):
+    return BenchmarkMemory(level, 0.1, {f"q{n}": (m, 0.04) for n, m in enumerate(shifts)})
+
+
+def test_compress_quantizes_shifts_and_costs_a_quarter_float_per_question():
+    memory = _toy(np.linspace(-3, 2, 400))
+    small = compress(memory)
+    assert small.compressed and small.floats == 5 + 400 / 4 < memory.floats
+    errors = [abs(small.questions[q][0] - memory.questions[q][0]) for q in memory.questions]
+    assert max(errors) <= 5 / 255 / 2 + 1e-12
+    assert all(v >= 0.04 for _, v in small.questions.values())
+    assert compress(_toy([1.0, 1.0])).questions["q0"][0] == 1.0  # flat grid
+
+
+def test_keep_top_keeps_the_largest_shifts():
+    kept = keep_top(_toy([0.1, -2.0, 0.5, 1.0]), 2)
+    assert set(kept.questions) == {"q1", "q3"}
+
+
+def _store(learner, memories):
+    for name, memory in memories.items():
+        learner.store[name] = memory
+        learner._enforce_budget()
+
+
+def test_informative_eviction_drops_small_shifts_from_any_benchmark():
+    learner = MemoryLfHL(budget=2 * 2 + 2 * 3, eviction="informative")
+    _store(learner, {"old": _toy([3.0, 0.01, 2.0]), "new": _toy([0.02, 1.0, 0.03])})
+    assert list(learner.store) == ["old", "new"] and learner.evicted == 0
+    assert set(learner.store["old"].questions) == {"q0", "q2"} and set(learner.store["new"].questions) == {"q1"}
+    assert learner.memory_floats <= learner.budget and learner.evicted_questions == 3
+
+
+def test_spread_eviction_gives_each_benchmark_the_same_number_of_questions():
+    learner = MemoryLfHL(budget=3 * 2 + 2 * 3, eviction="spread")
+    _store(learner, {"a": _toy([3.0, 2.0, 1.0]), "b": _toy([0.1, 0.3, 0.2]), "c": _toy([5.0])})
+    assert {name: list(m.questions) for name, m in learner.store.items()} == {
+        "a": ["q0"], "b": ["q1"], "c": ["q0"]}
+    assert learner.memory_floats <= learner.budget
+
+
+def test_budget_falls_back_to_fifo_when_levels_alone_do_not_fit():
+    for eviction in ("informative", "spread"):
+        learner = MemoryLfHL(budget=5, eviction=eviction)
+        _store(learner, {"a": _toy([1.0]), "b": _toy([2.0]), "c": _toy([3.0])})
+        assert list(learner.store) == ["b", "c"] and learner.memory_questions == 0 and learner.evicted == 1
+
+
+def test_unknown_eviction_raises():
+    with pytest.raises(ValueError):
+        MemoryLfHL(eviction="lru")
+
+
+def test_compressed_learner_and_shared_fits(s2_setup):
+    plain, small = _memory_learner(), _memory_learner(compress=True)
+    plain.memorize(s2_setup["old"].data, "b0")
+    small.memorize(s2_setup["old"].data, "b0")
+    assert small.store["b0"].compressed and small.memory_floats == 5 + len(ITEMS) / 4
+    assert plain.store["b0"].questions is not small.store["b0"].questions
+    plain.store["b0"].questions.clear()  # trimming one learner's copy leaves the shared fit intact
+    other = _memory_learner()
+    other.memorize(s2_setup["old"].data, "b0")
+    assert len(other.store["b0"].questions) == len(ITEMS)

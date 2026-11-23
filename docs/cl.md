@@ -266,7 +266,7 @@ benchmarks, and the number of folds or seeds that improve, as in the report.
 |---|---|---|---|---|
 | A | Online empirical Bayes | A sequential update of the starting level ℓ (Kalman bank) follows the drift and gets the budget-0 gain of Refit LfHL without keeping data | Up to Refit's −.0016 | Dev result: −.0012 alone, −.0015 with B (section 10) |
 | B | Test-time adaptation in one run | The `labeled` list contains other benchmarks of the same run. They can set the base level ℓ, which replaces the hand-set 0.35 | Small to medium on shifted data, from budget 1 only | Dev result: −.0004 alone, −.0002 on top of A (section 10) |
-| C | Persistent memory | Memories of benchmark level and question shifts give better priors than N(0, ·) when a benchmark comes back. System identity and family memories: later | None in S1 (C = A + B there), large in S2 | In progress (7.3) |
+| C | Persistent memory | Memories of benchmark level and question shifts give better priors than N(0, ·) when a benchmark comes back. System identity and family memories: later | None in S1 (C = A + B there), large in S2 | Dev result: −.0638 in S2 (section 10); memory policies in progress (7.4) |
 | D | Continual meta-learned predictor | A neural process or set transformer, trained as a residual on LfHL with replay or EWC | Unknown; risk that it only copies LfHL | Not started |
 | E | Acquisition bandit | A policy that buys questions other systems also buy makes question shifts active more often | Small to medium with pooling | Not started |
 
@@ -357,8 +357,80 @@ memory, the learner is exactly A + B.
 
 **Budget (`--budget <floats>`).** The memory keeps 2 + 2 × (number of
 questions) floats for each benchmark. When the total is more than the budget,
-the oldest benchmark is removed. This makes forgetting measurable: BWT as a
-function of the budget and of the time since the benchmark was observed.
+the oldest benchmark is removed (FIFO). This makes forgetting measurable: BWT
+as a function of the budget and of the time since the benchmark was observed.
+Section 7.4 replaces FIFO with better policies.
+
+### 7.4 Extension of C: what to keep in a small memory
+
+**Problem.** With FIFO, the gain kept grows only about in proportion to the
+memory (section 10, budget sweep): FIFO removes old benchmarks completely, so
+their new systems get no memory at all.
+
+**Two observations.**
+
+1. Most question shifts are close to 0. A shift m_q ≈ 0 gives almost the same
+   prior as no memory. The value of a remembered shift is about m_q²
+   (`question_value`).
+2. A shift is useful to 1–2 decimal places only. A float is too much.
+
+**Policies (`MemoryLfHL(eviction=..., compress=...)`).**
+
+| Policy | When the memory is over budget |
+|---|---|
+| `fifo` | Remove the oldest benchmark, whole |
+| `informative` | Remove the question shifts with the smallest m_q², from any benchmark |
+| `spread` | Give each benchmark the same number of question shifts (its largest ones) |
+| `compress` (with any policy) | Keep each m_q as an 8-bit code on a grid between the benchmark's smallest and largest shift, and one shared variance for each benchmark. Cost: 1/4 float for each question instead of 2, plus 5 floats for each benchmark |
+
+With `informative` and `spread`, a whole benchmark goes (FIFO) only when no
+question shifts are left. A removed question shift does not come back. The
+level of a benchmark is kept as long as possible, because it is only 2 floats.
+Floats count the stored values; question ids are not counted.
+
+**Learner names.** `run_s2.py` takes
+`memory_lfhl[@<budget>][:fifo|informative|spread][:compress]`, for example
+`memory_lfhl@25000:informative:compress`. All learners of a run share one
+warm-up fit of LfHL, and the memory fit of a benchmark is computed once for
+all learners (class cache `MemoryLfHL._remembered`).
+
+**Measure.** `python scripts/cl/memory_curve.py <run folder>` writes, for each
+learner, the floats kept at the end, C − Frozen at the end and after observe
+(M = 2), and the share of the unlimited end gain that is kept.
+
+**Result** (`runs/cl/s2/20261122-180507_s2_eviction_sweep`, M = 2). Share of
+the unlimited end gain (−.0638) that is kept. The full memory is 376k floats
+(47.6k compressed).
+
+| Floats | `fifo` | `informative` | `spread` | `fifo` + 8-bit | `informative` + 8-bit | `spread` + 8-bit |
+|---|---|---|---|---|---|---|
+| 12.5k (3%) | 11% | 49% | 56% | 32% | **91%** | 89% |
+| 25k (7%) | 12% | 62% | 70% | 36% | **98%** | **99%** |
+| 50k (13%) | 25% | 75% | 80% | 100% (fits) | 100% (fits) | 100% (fits) |
+| 100k (27%) | 32% | 92% | 90% | 100% (fits) | 100% (fits) | 100% (fits) |
+
+1. **8-bit codes lose nothing measurable.** Compressed − full unlimited
+   memory: −.0000 [−.0002, +.0002], at 1/8 of the floats.
+2. **Choosing what to keep matters more than memory size.** With the same floats,
+   `informative` and `spread` keep 4–5 times the gain of FIFO at 12.5k. They
+   keep every benchmark's level and its largest shifts; FIFO keeps 5 benchmarks.
+3. **`spread` and `informative` are not different.** `spread` − `informative`:
+   −.0043 [−.0185, +.0123] at 12.5k, −.0047 [−.0208, +.0142] at 25k; with
+   8-bit at 12.5k, `informative` − `spread` is −.0011 [−.0099, +.0058]. The
+   intervals include 0.
+4. **Together:** 8-bit plus `informative` keeps 91% of the gain with 3% of
+   the floats (12.5k), and 98% with 7%. It is still a little worse than the
+   unlimited memory: +.0057 [+.0030, +.0087].
+5. **Cost of trimming.** With `informative` and `spread`, the newest benchmark
+   is trimmed too, so the fresh gain (after) is smaller at small budgets
+   (−.038 for `informative` at 12.5k, against −.064). FIFO keeps the newest
+   benchmark whole but loses the old ones.
+6. **Question ids are not counted** in the floats. If each kept question also
+   costs one 32-bit id, the full memory is 564k, and 8-bit `informative` at
+   12.5k is 60k (11%, not 3%): compression saves 2.4 times, not 8 times. A
+   bitmap over the benchmark's question list (1 bit for each question) makes
+   the id cost small again. The policies without compression keep few
+   questions, so their share changes little (3.3% at 12.5k).
 
 ## 8. Code layout
 
@@ -413,3 +485,4 @@ Reuse the existing harness. Do not copy it:
 | 2026-11-22 | `cl/main`, A (uncommitted) | same, `--order shuffled --seed 1` and `--seed 2` | `runs/cl/streams/20261122-145457_shuffled1_r5_…`, `runs/cl/streams/20261122-151312_shuffled2_r5_…` | No drift at all (warm-up drawn at random too). A − Frozen (M = 1): +.0029 [−.0028, +.0093] (seed 1, 42/82); −.0014 [−.0039, +.0011] (seed 2, 56/82). A + B: +.0022 and −.0013 | Without drift, A gives no reliable gain (mean +.0008, both intervals include 0) and can cost. The chronological gain (−.0012, interval excludes 0) comes from a real shift. A is adaptation to distribution shift, not a general improvement |
 | 2026-11-22 | `cl/main`, C (uncommitted) | `run_s2.py --learners frozen_lfhl drift_run_lfhl memory_lfhl --run-size 5` | `runs/cl/s2/20261122-145353_s2_chronological_r5_frozen_lfhl_drift_run_lfhl_memory_lfhl` | Dev S2, 120 new-system pairs on 29 benchmarks. ALC after observe (M = 2): Frozen .2020, A + B .2006, C .1382. C − Frozen: −.0638 [−.0815, −.0457], better on 26/29 benchmarks. Memory gain (after − before, 72 stream pairs): C −.0598, A + B −.0003. BWT (end − after): C .0000 (no budget), A + B +.0010 (its drift moved on). C at B0: .1459 against .2355 for Frozen. Memory at the end: 376k floats for 109 benchmarks; updates 0.1–2.5 s each | C gives a large gain when a benchmark comes back: about 40 times the S1 gains. With no budget nothing is forgotten. A + B shows a small plasticity cost (BWT +.0010). Next: budget sweep |
 | 2026-11-22 | `cl/main`, C (uncommitted) | `run_s2.py --learners frozen_lfhl memory_lfhl@25000 memory_lfhl@50000 memory_lfhl@100000 memory_lfhl@200000 --run-size 5` | `runs/cl/s2/20261122-150853_s2_budget_sweep` | FIFO eviction, budget as share of the full memory (376k floats): 7%, 13%, 27%, 53%. C − Frozen at the end (M = 2): −.0074 [−.0224, +.0022], −.0160 [−.0340, +.0008], −.0202 [−.0389, −.0018], −.0228 [−.0410, −.0052]; no budget: −.0638. Gain kept at the end: 12%, 25%, 32%, 36%. Fresh memory (after, stream benchmarks): −.060 at every budget | FIFO forgets whole old benchmarks: the gain kept grows about in proportion to the memory, and even 53% of the memory keeps only 36% of the gain. Next: eviction that keeps the informative questions of every benchmark (section 7.3, extension 1) |
+| 2026-11-22 | `cl/main`, C extension 1 (uncommitted) | `run_s2.py --learners frozen_lfhl memory_lfhl memory_lfhl:compress memory_lfhl@{12500,25000,50000,100000}:{fifo,informative,spread}[:compress] --run-size 5`; `memory_curve.py` | `runs/cl/s2/20261122-180507_s2_eviction_sweep` | 27 learners, one shared fit. Share of the unlimited end gain kept (M = 2) at 12.5k / 25k / 50k / 100k floats: FIFO 11 / 12 / 25 / 32%; `informative` 49 / 62 / 75 / 92%; `spread` 56 / 70 / 80 / 90%; with 8-bit codes `informative` 91 / 98 / 100 / 100%, `spread` 89 / 99 / 100 / 100%. Compressed unlimited memory: −.0638 at 47.6k floats (full: 376k). 8-bit `informative` at 12.5k: −.0581 [−.0739, −.0418], better on 26/29 benchmarks. Run time 2 h (one fit for each benchmark instead of one for each learner) | Choosing what to keep, plus compression, removes almost all of FIFO's forgetting: 91% of the gain with 3% of the memory. `spread` and `informative` are not different (intervals include 0). Question ids are not counted: with 32-bit ids, 8-bit `informative` at 12.5k is 11% of the memory, not 3%. Next: extension 2 (freshness: memories that change when the benchmark changes) |
