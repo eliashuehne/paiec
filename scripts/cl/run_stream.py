@@ -58,7 +58,7 @@ def main():
     if args.kappa is not None:
         options["drift_run_lfhl"] = {"kappa": args.kappa}
     learners = {name: build(name, **options.get(name, {})) for name in args.learners}
-    name = args.name or (f"{args.order}{args.seed if args.order == 'random' else ''}_r{args.run_size}_"
+    name = args.name or (f"{args.order}{args.seed if args.order != 'chronological' else ''}_r{args.run_size}_"
                          f"{'_'.join(args.learners)}")
     run_dir = run_stream(learners, view, stream, holdout, pool_sizes=args.pool_sizes, run_size=args.run_size,
                          end_scores=args.end_scores, name=name, config=vars(args))

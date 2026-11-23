@@ -17,7 +17,7 @@ import pandas as pd
 
 from .holdout import benchmark_units, known_date, unit_dates
 
-ORDERS = ("chronological", "random")
+ORDERS = ("chronological", "random", "shuffled")
 
 
 @dataclass(frozen=True)
@@ -49,12 +49,27 @@ def build_stream(
     remaining units, by date (``chronological``, ties by name) or in a seeded
     permutation (``random``). With ``random`` the warm-up is the same as with
     ``chronological``, so only the order of the steps changes.
+
+    ``shuffled`` ignores dates altogether: all units are permuted and the
+    first ones form the warm-up. It is the control without any drift, not even
+    between the warm-up and the steps.
     """
     if order not in ORDERS:
         raise ValueError(f"order must be one of {ORDERS}")
     if not 0 <= warmup_fraction < 1:
         raise ValueError("warmup_fraction must be in [0, 1)")
     units = benchmark_units(benchmarks, groups)
+    if order == "shuffled":
+        names = sorted(units)
+        names = [names[index] for index in np.random.default_rng(seed).permutation(len(names))]
+        warmup_units, size = [], 0
+        while names and size < warmup_fraction * len(benchmarks):
+            warmup_units.append(names.pop(0))
+            size += len(units[warmup_units[-1]])
+        if not names:
+            raise ValueError("the warm-up takes every benchmark; lower warmup_fraction")
+        warmup = tuple(sorted(name for unit in warmup_units for name in units[unit]))
+        return Stream(order, seed, warmup, tuple(name for unit in names for name in units[unit]))
     by_unit = unit_dates(units, dates)
     undated = sorted(unit for unit, date in by_unit.items() if not known_date(date))
     dated = sorted((unit for unit, date in by_unit.items() if known_date(date)), key=lambda u: (by_unit[u], u))

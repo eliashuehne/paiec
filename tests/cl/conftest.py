@@ -16,16 +16,22 @@ REVISION = "rev0"
 ITEMS = [f"i{n:03d}" for n in range(100)]
 
 
-def write_benchmark(root, name, subjects, seed, release_date=""):
+def write_benchmark(root, name, subjects, seed, release_date="", subject_dates=None, easy=None):
     directory = root / name / "formatted_tables"
     directory.mkdir(parents=True)
     pd.DataFrame([{"benchmark_id": name, "response_type": "binary", "granularity": "item",
                    "release": "public", "release_date": release_date}]).to_parquet(directory / "benchmarks.parquet")
     pd.DataFrame({"item_id": ITEMS, "content": [f"{name} question {i}" for i in ITEMS],
                   "item_features": ""}).to_parquet(directory / "items.parquet")
-    pd.DataFrame({"subject_id": subjects, "display_name": subjects}).to_parquet(directory / "subjects.parquet")
+    pd.DataFrame({"subject_id": subjects, "display_name": subjects,
+                  "release_date": subject_dates or [""] * len(subjects)}).to_parquet(directory / "subjects.parquet")
     rng = np.random.default_rng(seed)
-    pd.DataFrame([{"subject_id": s, "item_id": i, "response": float(rng.integers(2)), "trial": 1,
+
+    def label(item):
+        # ``easy``: a set of questions everyone answers correctly; the rest are wrong. Else random.
+        return float(item in easy) if easy is not None else float(rng.integers(2))
+
+    pd.DataFrame([{"subject_id": s, "item_id": i, "response": label(i), "trial": 1,
                    "interactors": ""} for s in subjects for i in ITEMS]).to_parquet(directory / "responses.parquet")
 
 

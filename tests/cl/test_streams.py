@@ -58,3 +58,16 @@ def test_view_stream_reads_dates_from_the_view(dev_setup, tmp_path):
     assert stream.warmup == ("d0", "d1")
     assert stream.steps == ("d2", "d3", "d4", "d5")
     assert "sealed" not in stream.warmup + stream.steps
+
+
+def test_shuffled_order_draws_warmup_and_steps_at_random():
+    first = build_stream(NAMES, DATES, order="shuffled", seed=5)
+    again = build_stream(NAMES, DATES, order="shuffled", seed=5)
+    other = build_stream(NAMES, DATES, order="shuffled", seed=6)
+    assert first == again and (first.warmup, first.steps) != (other.warmup, other.steps)
+    assert sorted(first.warmup + first.steps) == NAMES and len(first.warmup) == 2
+    dates = {**DATES, "b0": None}
+    assert "b0" in build_stream(NAMES, dates, order="shuffled", seed=5).warmup + \
+        build_stream(NAMES, dates, order="shuffled", seed=5).steps  # undated may be a step
+    family = build_stream(NAMES, DATES, [["b3", "b6"]], order="shuffled", seed=5)
+    assert ("b3" in family.warmup) == ("b6" in family.warmup)

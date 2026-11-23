@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from functools import partial
 
-from .learners import DriftLfHL, FrozenLfHL, RefitLfHL, RunAdaptiveLfHL
+from .learners import DriftLfHL, FrozenLfHL, MemoryLfHL, RefitLfHL, RunAdaptiveLfHL
 
 REGISTRY: dict[str, Callable[..., object]] = {
     "frozen_lfhl": FrozenLfHL,
@@ -13,6 +13,7 @@ REGISTRY: dict[str, Callable[..., object]] = {
     "run_adaptive": RunAdaptiveLfHL,                      # B
     "drift_lfhl": DriftLfHL,                              # A (kappa = 0)
     "drift_run_lfhl": partial(DriftLfHL, kappa=None),     # A + B (kappa learned)
+    "memory_lfhl": MemoryLfHL,                            # C (on top of A + B)
 }
 
 

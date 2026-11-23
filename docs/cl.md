@@ -192,8 +192,13 @@ with drift over time.
 
 1. The stream contains the development benchmarks with scoreable pairs. A
    family is one unit and stays together.
-2. **Order.** Chronological by the date of the unit (section 2.2). Seeded random
-   orders measure the effect of the order.
+2. **Order.** Chronological by the date of the unit (section 2.2). Two
+   controls:
+   - `random`: the same warm-up (the oldest units), with the steps in a seeded
+     random order. This removes the drift inside the steps, but not the
+     shift between the warm-up and the steps.
+   - `shuffled`: all units in a seeded random order; the first units are the
+     warm-up. This removes all drift.
 3. **Warm-up.** The oldest units (25% of the benchmarks by default) and all
    undated units are the warm-up. Each learner starts with one offline fit on
    the warm-up (`start`). The warm-up is not scored.
@@ -261,7 +266,7 @@ benchmarks, and the number of folds or seeds that improve, as in the report.
 |---|---|---|---|---|
 | A | Online empirical Bayes | A sequential update of the starting level ℓ (Kalman bank) follows the drift and gets the budget-0 gain of Refit LfHL without keeping data | Up to Refit's −.0016 | Dev result: −.0012 alone, −.0015 with B (section 10) |
 | B | Test-time adaptation in one run | The `labeled` list contains other benchmarks of the same run. They can set the base level ℓ, which replaces the hand-set 0.35 | Small to medium on shifted data, from budget 1 only | Dev result: −.0004 alone, −.0002 on top of A (section 10) |
-| C | Persistent memory | Memories of system ability (by recovered identity), question shifts and family priors give better priors than N(0, ·) | Small in S1, large in S2 | Not started |
+| C | Persistent memory | Memories of benchmark level and question shifts give better priors than N(0, ·) when a benchmark comes back. System identity and family memories: later | None in S1 (C = A + B there), large in S2 | In progress (7.3) |
 | D | Continual meta-learned predictor | A neural process or set transformer, trained as a residual on LfHL with replay or EWC | Unknown; risk that it only copies LfHL | Not started |
 | E | Acquisition bandit | A policy that buys questions other systems also buy makes question shifts active more often | Small to medium with pooling | Not started |
 
@@ -316,6 +321,45 @@ d_b = δ_t + e_b,  e_b ~ N(0, R_b)  (one observed benchmark)
 **A + B (`drift_run_lfhl`).** The run shift of B is added on top of δ. The
 messages of B are relative to δ, and κ is learned from the residuals d_b − δ.
 
+### 7.3 Direction C: memory, in scenario S2 (`learners/memory.py`, `s2.py`)
+
+**S2 on the development data.** The newest 20% of dated scoreable pairs in the
+development view (by subject release date, the same rule as the sealed S2)
+are "new systems". The cutoff is 2024-12-20: 120 pairs on 29 benchmarks.
+`python scripts/cl/run_s2.py --build` makes an old-systems view
+(`payload/cl/dev_s2/`) without the new systems. Learners start and observe on
+this view. The new systems are scored from the development view, three times
+for each benchmark:
+
+| Phase | When | Measures |
+|---|---|---|
+| `before` | Before the benchmark is observed | No memory of it |
+| `after` | Right after `observe` | Fresh memory |
+| `end` | After the whole stream | What is left of the memory |
+
+Memory gain = after − before. Backward transfer (BWT) = end − after. The new
+systems of warm-up benchmarks are scored `after` the warm-up and at the `end`.
+
+**Learner `memory_lfhl`** (A + B, plus a memory; memory class `memory`).
+On `observe(b)` it fits the LfHL posterior on the systems it can see on b (at
+most 30 systems, the most active, and 3,000 questions) and keeps:
+
+- the benchmark level: mean and variance of β_b;
+- for each question: the shift m_q and its variance s_q.
+
+The memory fit has no tag columns: with many systems for each question, the
+question shift absorbs the tag effects, and tag columns make the fit very
+slow. When b comes back with new systems, the memory is an informed prior:
+each start is shifted by β̂_b + m_q, the level prior variance is the
+remembered variance (through an equivalent `PoolPrior`, so no competition code
+changes), and s_q is added to the predictive variance. On a benchmark without
+memory, the learner is exactly A + B.
+
+**Budget (`--budget <floats>`).** The memory keeps 2 + 2 × (number of
+questions) floats for each benchmark. When the total is more than the budget,
+the oldest benchmark is removed. This makes forgetting measurable: BWT as a
+function of the budget and of the time since the benchmark was observed.
+
 ## 8. Code layout
 
 ```
@@ -364,3 +408,8 @@ Reuse the existing harness. Do not copy it:
 | 2026-11-22 | `cl/main`, C5 (uncommitted at start) | `run_stream.py --learners frozen_lfhl refit_lfhl --end-scores` | `runs/cl/streams/20261122-113350_chronological_frozen_lfhl_refit_lfhl` | Same stream. Refit (every 10) − Frozen: −.0016 [−.0031, −.0003] (M = 1, better on 45/81), −.0013 [−.0025, −.0002] (M = 2, 44/81). Gain mostly at B0 (−.0067) and B1 (−.0030). By thirds of the stream: −.0012, −.0000, −.0042. Refitted ℓ moves from +0.2 (warm-up) to −0.2 (end); τ from 1.78 to 1.58. Cost: 2,039 s of refits against 73 s. End − prequential for Refit: −.0139 (in-sample: it was refitted on those benchmarks) | LfHL does improve with more benchmarks, mainly through its starting level. The drift is not monotonic (dev gets harder, the held-out test is easier). Target for A: reach the B0 gain without keeping the data |
 | 2026-11-22 | `cl/main`, C5 + B (uncommitted) | `run_stream.py --learners frozen_lfhl run_adaptive --run-size 5 --end-scores` | `runs/cl/streams/20261122-115423_chronological_r5_frozen_lfhl_run_adaptive` | Dev stream: 29 warm-up, 81 steps, 807 pairs. Frozen .2117 / .2094 (M = 1, 2). B − Frozen: −.0004 [−.0007, −.0001] (M = 1, better on 54/81 benchmarks), −.0003 [−.0006, −.0001] (M = 2, 51/81). Gain at budgets 1 and 3 (−.0009, −.0007 at M = 1), zero at 31. Learned κ: mean 0.59, range 0–0.81. B0 is .2523 for both, worse than 0.5 | B helps a little; the interval excludes 0. B0 error remains (a job for A) |
 | 2026-11-22 | `cl/main`, A (uncommitted) | `run_stream.py --learners frozen_lfhl drift_lfhl drift_run_lfhl --run-size 5 --end-scores` | `runs/cl/streams/20261122-122554_chronological_r5_frozen_lfhl_drift_lfhl_drift_run_lfhl` | Same stream. A − Frozen: −.0012 [−.0022, −.0004] (M = 1, 51/81), −.0010 [−.0017, −.0003] (M = 2). A + B − Frozen: −.0015 [−.0023, −.0007] (M = 1, 52/81), −.0012 [−.0018, −.0006] (M = 2). A + B − A: −.0002 [−.0004, −.0000] (M = 2). B0: −.0052 for both. Tracked δ: +0.44 (step 7), −0.48 (step 39), −0.35 (end). Cost: about 50 s of updates for the whole stream (Refit: 2,039 s) | A + B matches Refit LfHL (−.0016) with a narrower interval, at 2.5% of its update cost and without past data. A gives most of the gain; B adds a little on top |
+| 2026-11-22 | `cl/main`, A (uncommitted) | `run_stream.py --learners frozen_lfhl drift_lfhl drift_run_lfhl --run-size 5 --order random --seed 1` | `runs/cl/streams/20261122-142956_random1_r5_frozen_lfhl_drift_lfhl_drift_run_lfhl` | Same warm-up, steps in random order. A − Frozen: −.0012 [−.0021, −.0004] (M = 1, 48/81). A + B − Frozen: −.0013 [−.0021, −.0005] (M = 1, 51/81) | The gain of A does not need the chronological order of the steps. Most of it corrects the shift between the old warm-up and the later benchmarks. B gives less (−.0001) without the order. Control `shuffled` follows |
+| 2026-11-22 | `cl/main`, A (uncommitted) | same, `--order random --seed 2` | `runs/cl/streams/20261122-145049_random2_r5_frozen_lfhl_drift_lfhl_drift_run_lfhl` | A − Frozen: −.0006 [−.0012, +.0001] (M = 1, 51/81). A + B − Frozen: −.0006 [−.0012, +.0001] (M = 1, 51/81) | Smaller than seed 1 (−.0012) and the interval includes 0: the step order matters for part of the gain. Two random seeds: −.0012 and −.0006, against −.0012 in chronological order |
+| 2026-11-22 | `cl/main`, A (uncommitted) | same, `--order shuffled --seed 1` and `--seed 2` | `runs/cl/streams/20261122-145457_shuffled1_r5_…`, `runs/cl/streams/20261122-151312_shuffled2_r5_…` | No drift at all (warm-up drawn at random too). A − Frozen (M = 1): +.0029 [−.0028, +.0093] (seed 1, 42/82); −.0014 [−.0039, +.0011] (seed 2, 56/82). A + B: +.0022 and −.0013 | Without drift, A gives no reliable gain (mean +.0008, both intervals include 0) and can cost. The chronological gain (−.0012, interval excludes 0) comes from a real shift. A is adaptation to distribution shift, not a general improvement |
+| 2026-11-22 | `cl/main`, C (uncommitted) | `run_s2.py --learners frozen_lfhl drift_run_lfhl memory_lfhl --run-size 5` | `runs/cl/s2/20261122-145353_s2_chronological_r5_frozen_lfhl_drift_run_lfhl_memory_lfhl` | Dev S2, 120 new-system pairs on 29 benchmarks. ALC after observe (M = 2): Frozen .2020, A + B .2006, C .1382. C − Frozen: −.0638 [−.0815, −.0457], better on 26/29 benchmarks. Memory gain (after − before, 72 stream pairs): C −.0598, A + B −.0003. BWT (end − after): C .0000 (no budget), A + B +.0010 (its drift moved on). C at B0: .1459 against .2355 for Frozen. Memory at the end: 376k floats for 109 benchmarks; updates 0.1–2.5 s each | C gives a large gain when a benchmark comes back: about 40 times the S1 gains. With no budget nothing is forgotten. A + B shows a small plasticity cost (BWT +.0010). Next: budget sweep |
+| 2026-11-22 | `cl/main`, C (uncommitted) | `run_s2.py --learners frozen_lfhl memory_lfhl@25000 memory_lfhl@50000 memory_lfhl@100000 memory_lfhl@200000 --run-size 5` | `runs/cl/s2/20261122-150853_s2_budget_sweep` | FIFO eviction, budget as share of the full memory (376k floats): 7%, 13%, 27%, 53%. C − Frozen at the end (M = 2): −.0074 [−.0224, +.0022], −.0160 [−.0340, +.0008], −.0202 [−.0389, −.0018], −.0228 [−.0410, −.0052]; no budget: −.0638. Gain kept at the end: 12%, 25%, 32%, 36%. Fresh memory (after, stream benchmarks): −.060 at every budget | FIFO forgets whole old benchmarks: the gain kept grows about in proportion to the memory, and even 53% of the memory keeps only 36% of the gain. Next: eviction that keeps the informative questions of every benchmark (section 7.3, extension 1) |
