@@ -27,12 +27,28 @@ memory is over budget (docs/cl.md, section 7.4):
 ``compress`` keeps each question shift as an 8-bit code on a per-benchmark grid
 and one shared variance per benchmark, so a question costs 1/4 float instead
 of 2. Only when the question shifts are all gone do whole benchmarks go (FIFO).
-Floats count stored values; question ids are not counted.
+
+``revisit`` chooses what happens when a benchmark is observed again with new
+systems (docs/cl.md, section 7.5):
+
+* ``replace``: the new fit replaces the memory (all plasticity);
+* ``keep``: the first memory stays (all stability);
+* ``consolidate``: precision-weighted mean of the old and new memory, as if
+  the level and the question shifts never changed;
+* ``decay``: the same, but the old variances grow by q first (a random walk
+  of the shifts between visits). ``decay_q`` fixes q; ``None`` learns it from
+  the data by moment matching: E[(m_new - m_old)^2] = s_old + s_new + q.
+
+Floats also count which questions are kept: a bitmap over the benchmark's
+question list (1 bit for each question) or a list of 32-bit indices, whichever
+is smaller. In code the shifts stay in a dict keyed by question; the bitmap is
+how they would be stored.
 """
 
 from __future__ import annotations
 
 import hashlib
+import math
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
 from typing import ClassVar
@@ -50,6 +66,7 @@ from .drift import DriftLfHL
 from .static import model_state
 
 EVICTIONS = ("fifo", "informative", "spread")
+REVISITS = ("replace", "keep", "consolidate", "decay")
 CODE_BITS = 8
 
 
@@ -61,6 +78,7 @@ class BenchmarkMemory:
     level_variance: float
     questions: dict  # item_key -> (shift mean, shift variance)
     compressed: bool = False
+    universe: int = 0  # questions in the benchmark (size of the id bitmap); 0 = ids not counted
 
     @property
     def overhead(self) -> float:
@@ -71,9 +89,19 @@ class BenchmarkMemory:
     def question_cost(self) -> float:
         return CODE_BITS / 32 if self.compressed else 2.0
 
+    def id_floats(self, count: int) -> float:
+        """Floats to store which ``count`` questions are kept: bitmap or index list, the smaller."""
+        if not self.universe:
+            return 0.0
+        return float(min(math.ceil(self.universe / 32), count))
+
+    def floats_with(self, count: int) -> float:
+        count = min(count, len(self.questions))
+        return self.overhead + self.question_cost * count + self.id_floats(count)
+
     @property
     def floats(self) -> float:
-        return self.overhead + self.question_cost * len(self.questions)
+        return self.floats_with(len(self.questions))
 
 
 def question_value(shift: tuple[float, float]) -> float:
@@ -92,7 +120,8 @@ def compress(memory: BenchmarkMemory, bits: int = CODE_BITS) -> BenchmarkMemory:
     codes = np.round((means - low) / step) if step else np.zeros_like(means)
     variance = shared + step * step / 12.0
     questions = {q: (low + float(c) * step, variance) for q, c in zip(memory.questions, codes)}
-    return BenchmarkMemory(memory.level_mean, memory.level_variance, questions, compressed=True)
+    return BenchmarkMemory(memory.level_mean, memory.level_variance, questions, compressed=True,
+                           universe=memory.universe)
 
 
 def keep_top(memory: BenchmarkMemory, count: int) -> BenchmarkMemory:
@@ -127,6 +156,35 @@ def remember(starts, subjects, tags, items, labels, prior: PoolPrior) -> Benchma
     return BenchmarkMemory(level_mean, level_variance, questions)
 
 
+def combine(old: tuple[float, float], new: tuple[float, float]) -> tuple[float, float]:
+    """Precision-weighted mean and variance of two Gaussian estimates of the same quantity."""
+    old_precision, new_precision = 1.0 / max(old[1], 1e-9), 1.0 / max(new[1], 1e-9)
+    precision = old_precision + new_precision
+    return (old_precision * old[0] + new_precision * new[0]) / precision, 1.0 / precision
+
+
+def merge(old: BenchmarkMemory, new: BenchmarkMemory, q: float = 0.0, level_q: float = 0.0) -> BenchmarkMemory:
+    """Consolidate two memories of one benchmark; the old one's variances grow by q (level: level_q)."""
+    questions = {question: (mean, variance + q) for question, (mean, variance) in old.questions.items()}
+    for question, shift in new.questions.items():
+        questions[question] = combine(questions[question], shift) if question in questions else shift
+    level_mean, level_variance = combine((old.level_mean, old.level_variance + level_q),
+                                         (new.level_mean, new.level_variance))
+    return BenchmarkMemory(level_mean, level_variance, questions, universe=new.universe or old.universe)
+
+
+def drift_moments(old: BenchmarkMemory, new: BenchmarkMemory) -> tuple[float, int, float]:
+    """Sum of (m_new - m_old)^2 - s_old - s_new over shared questions, their count, and the level's term."""
+    total, count = 0.0, 0
+    for question, (mean, variance) in new.questions.items():
+        if question in old.questions:
+            old_mean, old_variance = old.questions[question]
+            total += (mean - old_mean) ** 2 - old_variance - variance
+            count += 1
+    level = (new.level_mean - old.level_mean) ** 2 - old.level_variance - new.level_variance
+    return total, count, level
+
+
 def informed_prior(prior: PoolPrior, level_variance: float) -> PoolPrior:
     """A PoolPrior whose level variance is ``level_variance`` and whose own variance is unchanged."""
     if prior.share <= 0:
@@ -145,11 +203,20 @@ class MemoryLfHL(DriftLfHL):
     budget: int | None = None  # floats kept; None = no limit
     eviction: str = "fifo"
     compress: bool = False
+    revisit: str = "replace"
+    decay_q: float | None = None  # revisit="decay": fixed q; None = learned
+    prior_q: float = 0.0  # learned q starts here, with the weight of prior_count questions
+    prior_count: float = 100.0
     max_subjects: int = 30
     max_questions: int = 3000
     store: OrderedDict = field(default_factory=OrderedDict, init=False, repr=False)
     evicted: int = field(default=0, init=False)  # whole benchmarks
     evicted_questions: int = field(default=0, init=False)
+    revisits: int = field(default=0, init=False)
+    q_sum: float = field(default=0.0, init=False)
+    q_count: int = field(default=0, init=False)
+    level_q_sum: float = field(default=0.0, init=False)
+    level_q_count: int = field(default=0, init=False)
     _memory_run: dict = field(default_factory=dict, init=False, repr=False)
 
     # Fits are shared between learners with the same model and data (a sweep of budgets and policies
@@ -159,6 +226,8 @@ class MemoryLfHL(DriftLfHL):
     def __post_init__(self):
         if self.eviction not in EVICTIONS:
             raise ValueError(f"eviction must be one of {EVICTIONS}")
+        if self.revisit not in REVISITS:
+            raise ValueError(f"revisit must be one of {REVISITS}")
 
     # --- building the memory -------------------------------------------------
 
@@ -176,9 +245,34 @@ class MemoryLfHL(DriftLfHL):
         if memory is None:
             return
         memory = replace(memory, questions=dict(memory.questions))  # each learner trims its own copy
+        old = self.store.get(benchmark)
+        if old is not None:
+            self.revisits += 1
+            if self.revisit == "keep":
+                return
+            if self.revisit in ("consolidate", "decay"):
+                memory = self._consolidate(old, memory)
         self.store[benchmark] = compress(memory) if self.compress else memory
         self.store.move_to_end(benchmark)
         self._enforce_budget()
+
+    def _consolidate(self, old: BenchmarkMemory, new: BenchmarkMemory) -> BenchmarkMemory:
+        if self.revisit == "consolidate":
+            return merge(old, new)
+        total, count, level = drift_moments(old, new)
+        self.q_sum, self.q_count = self.q_sum + total, self.q_count + count
+        self.level_q_sum, self.level_q_count = self.level_q_sum + level, self.level_q_count + 1
+        return merge(old, new, *self.current_q)
+
+    @property
+    def current_q(self) -> tuple[float, float]:
+        """Process noise of the question shifts and of the level between two visits."""
+        if self.decay_q is not None:
+            return self.decay_q, self.decay_q
+        weight = self.prior_count * self.prior_q
+        q = (weight + self.q_sum) / (self.prior_count + self.q_count)
+        level_q = (self.prior_q + self.level_q_sum) / (1 + self.level_q_count)
+        return max(q, 0.0), max(level_q, 0.0)
 
     def _fit_memory(self, data_root, benchmark: str) -> BenchmarkMemory | None:
         tables = load_benchmark(data_root, benchmark)
@@ -196,12 +290,13 @@ class MemoryLfHL(DriftLfHL):
         if responses.empty:
             return None
         records = {s: subject_record(tables.subjects.loc[s]) for s in subjects}
-        reference = records[subjects[0]]
         items = {i: item_record(tables.items.loc[i], benchmark) for i in questions}
-        starts = {i: self.model._logit(reference, items[i]) for i in questions}
         model = self.model
-        return remember(
-            [starts[i] for i in responses["item_id"]],
+        # Each system's own start, as at prediction time: the remembered level and shifts are then
+        # relative to the start of whichever system is predicted, and memories fitted on different
+        # systems (section 7.5) are comparable.
+        memory = remember(
+            [model._logit(records[s], items[i]) for s, i in zip(responses["subject_id"], responses["item_id"])],
             [subject_key(records[s]) for s in responses["subject_id"]],
             [parse_tags(items[i]["item_features"]) for i in responses["item_id"]],
             [item_key(items[i]) for i in responses["item_id"]],
@@ -210,6 +305,7 @@ class MemoryLfHL(DriftLfHL):
             # and tag columns would make this fit (systems x questions rows) very slow.
             PoolPrior(model.tau, model.share, 0.0, model.item_sigma),
         )
+        return replace(memory, universe=len(tables.items))
 
     # --- the budget -------------------------------------------------------------
 
@@ -235,8 +331,9 @@ class MemoryLfHL(DriftLfHL):
             if excess <= 0:
                 break
             memory = self.store[benchmark]
+            before = memory.floats
             del memory.questions[question]
-            excess -= memory.question_cost
+            excess -= before - memory.floats
             self.evicted_questions += 1
 
     def _spread_questions(self) -> None:
@@ -244,7 +341,7 @@ class MemoryLfHL(DriftLfHL):
         memories = list(self.store.values())
 
         def floats(count):
-            return sum(m.overhead + m.question_cost * min(len(m.questions), count) for m in memories)
+            return sum(m.floats_with(count) for m in memories)
 
         low, high = 0, max(len(m.questions) for m in memories)
         while low < high:
@@ -327,8 +424,17 @@ class MemoryLfHL(DriftLfHL):
         state["state_floats"] += self.memory_floats
         return {**state, "memory_floats": self.memory_floats, "memory_benchmarks": len(self.store),
                 "memory_questions": self.memory_questions, "evicted": self.evicted,
-                "evicted_questions": self.evicted_questions}
+                "evicted_questions": self.evicted_questions, "revisits": self.revisits,
+                "decay_q": self.current_q[0], "decay_level_q": self.current_q[1]}
 
 
-__all__ = ["EVICTIONS", "BenchmarkMemory", "MemoryLfHL", "compress", "informed_prior", "keep_top",
+@dataclass
+class PooledMemoryLfHL(MemoryLfHL):
+    """Reference for revisits: refits each memory on all the labels seen so far (memory class ``all``)."""
+
+    memory: ClassVar[str] = "all"
+
+
+__all__ = ["EVICTIONS", "PooledMemoryLfHL", "REVISITS", "BenchmarkMemory", "MemoryLfHL", "combine", "compress", "drift_moments",
+           "merge", "informed_prior", "keep_top",
            "question_value", "remember"]

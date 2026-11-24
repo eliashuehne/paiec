@@ -27,11 +27,14 @@ def write_benchmark(root, name, subjects, seed, release_date="", subject_dates=N
                   "release_date": subject_dates or [""] * len(subjects)}).to_parquet(directory / "subjects.parquet")
     rng = np.random.default_rng(seed)
 
-    def label(item):
-        # ``easy``: a set of questions everyone answers correctly; the rest are wrong. Else random.
-        return float(item in easy) if easy is not None else float(rng.integers(2))
+    def label(subject, item):
+        # ``easy``: questions everyone answers correctly (a set, or a function of the subject that
+        # returns one); the rest are wrong. Else random.
+        if easy is None:
+            return float(rng.integers(2))
+        return float(item in (easy(subject) if callable(easy) else easy))
 
-    pd.DataFrame([{"subject_id": s, "item_id": i, "response": label(i), "trial": 1,
+    pd.DataFrame([{"subject_id": s, "item_id": i, "response": label(s, i), "trial": 1,
                    "interactors": ""} for s in subjects for i in ITEMS]).to_parquet(directory / "responses.parquet")
 
 

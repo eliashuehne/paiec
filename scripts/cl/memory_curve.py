@@ -20,10 +20,9 @@ import pandas as pd
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
-sys.path.insert(0, str(ROOT / "scripts" / "cl"))
 
 from paiec.cl.metrics import compare, pair_alc  # noqa: E402
-from run_s2 import parse_spec  # noqa: E402
+from paiec.cl.registry import parse_spec  # noqa: E402
 
 
 def memory_curve(run_dir: Path, pool: str = "2", reference: str = "frozen_lfhl",

@@ -22,6 +22,25 @@ def fit_lfhl(data_root, benchmarks: Sequence[str]):
     return PooledOffset().fit(data_root, list(benchmarks))
 
 
+def shared_fit(fit: Callable | None = None) -> Callable:
+    """``fit`` (default ``fit_lfhl``) computed once per benchmark set; each caller gets its own copy.
+
+    Learners of one run then start from the same model, and the warm-up fit runs once.
+    """
+    import copy
+
+    fit = fit or fit_lfhl
+    fitted = {}
+
+    def cached(data_root, benchmarks):
+        key = (str(data_root), tuple(benchmarks))
+        if key not in fitted:
+            fitted[key] = fit(data_root, benchmarks)
+        return copy.deepcopy(fitted[key])
+
+    return cached
+
+
 def model_state(model) -> dict:
     """Fitted LfHL parameters and the number of floats the model keeps."""
     state = {name: float(getattr(model, name)) for name in PARAMETERS if hasattr(model, name)}

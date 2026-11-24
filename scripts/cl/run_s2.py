@@ -13,7 +13,6 @@ end. Results go to runs/cl/s2/<time>_<name>/.
 from __future__ import annotations
 
 import argparse
-import copy
 import sys
 from pathlib import Path
 
@@ -23,64 +22,22 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from paiec.cl.dataview import DEFAULT_VIEW, load_view  # noqa: E402
-from paiec.cl.learners.memory import EVICTIONS  # noqa: E402
-from paiec.cl.learners.static import fit_lfhl  # noqa: E402
+from paiec.cl.learners.static import shared_fit  # noqa: E402
 from paiec.cl.holdout import DEFAULT_PATH, load_holdout  # noqa: E402
 from paiec.cl.metrics import compare, pair_alc, summary  # noqa: E402
-from paiec.cl.registry import REGISTRY, build  # noqa: E402
+from paiec.cl.registry import REGISTRY, build_spec, parse_spec  # noqa: E402
 from paiec.cl.s2 import DEFAULT_S2_VIEW, build_s2_view, load_s2_view, memory_effects, run_s2_stream  # noqa: E402
 from paiec.cl.streams import ORDERS, Stream, view_stream  # noqa: E402
-
-
-def parse_spec(text: str) -> tuple[str, dict]:
-    """``name`` or ``memory_lfhl[@<budget>][:<eviction>][:compress]`` -> (name, memory options)."""
-    head, *flags = text.split(":")
-    name, _, budget = head.partition("@")
-    if name not in REGISTRY or ((budget or flags) and name != "memory_lfhl"):
-        raise ValueError(text)
-    options = {}
-    if budget:
-        if not budget.isdigit():
-            raise ValueError(text)
-        options["budget"] = int(budget)
-    for flag in flags:
-        if flag in EVICTIONS and "eviction" not in options:
-            options["eviction"] = flag
-        elif flag == "compress" and "compress" not in options:
-            options["compress"] = True
-        else:
-            raise ValueError(text)
-    return name, options
 
 
 def learner_spec(text: str) -> str:
     try:
         parse_spec(text)
-    except ValueError:
+    except ValueError as error:
         raise argparse.ArgumentTypeError(
-            f"unknown learner {text!r}; use a registry name or memory_lfhl[@budget][:{'|'.join(EVICTIONS)}]"
-            "[:compress]") from None
+            f"{error}; use a registry name or memory_lfhl[@budget][:fifo|informative|spread][:compress]"
+            "[:replace|keep|consolidate|decay]") from None
     return text
-
-
-def shared_fit():
-    """``fit_lfhl`` computed once per benchmark set; each learner gets its own copy of the model."""
-    fitted = {}
-
-    def fit(data_root, benchmarks):
-        key = (str(data_root), tuple(benchmarks))
-        if key not in fitted:
-            fitted[key] = fit_lfhl(data_root, benchmarks)
-        return copy.deepcopy(fitted[key])
-
-    return fit
-
-
-def make_learner(spec: str, default_budget, fit):
-    name, options = parse_spec(spec)
-    if name == "memory_lfhl":
-        options.setdefault("budget", default_budget)
-    return build(name, fit=fit, **options)
 
 
 def main():
@@ -118,7 +75,7 @@ def main():
     if args.limit_steps:
         stream = Stream(stream.order, stream.seed, stream.warmup, stream.steps[: args.limit_steps])
     fit = shared_fit()
-    learners = {spec: make_learner(spec, args.budget, fit) for spec in args.learners}
+    learners = {spec: build_spec(spec, fit=fit, budget=args.budget) for spec in args.learners}
     name = args.name or f"s2_{args.order}_r{args.run_size}_" + "_".join(args.learners).replace("@", "b").replace(":", "-")
     run_dir = run_s2_stream(learners, view, old, split, stream, holdout, pool_sizes=args.pool_sizes,
                             run_size=args.run_size, name=name, config=vars(args))

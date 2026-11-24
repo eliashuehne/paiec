@@ -85,7 +85,7 @@ def test_empty_memory_is_exactly_a_plus_b(s2_setup):
 def test_memory_moves_easy_and_hard_questions_apart(s2_setup):
     learner = _memory_learner()
     learner.memorize(s2_setup["old"].data, "b0")
-    assert "b0" in learner.store and learner.memory_floats == 2 + 2 * len(ITEMS)
+    assert "b0" in learner.store and learner.memory_floats == 2 + 2 * len(ITEMS) + math.ceil(len(ITEMS) / 32)
     tables = load_benchmark(s2_setup["view"].data, "b0")
     subject = {"normalized_name": "b0new"}
 
@@ -98,7 +98,7 @@ def test_memory_moves_easy_and_hard_questions_apart(s2_setup):
 
 
 def test_budget_evicts_the_oldest_benchmark_first(s2_setup):
-    learner = _memory_learner(budget=2 * (2 + 2 * len(ITEMS)))
+    learner = _memory_learner(budget=2 * (2 + 2 * len(ITEMS) + math.ceil(len(ITEMS) / 32)))
     for name in ("b0", "b1", "b2"):
         learner.memorize(s2_setup["old"].data, name)
     assert list(learner.store) == ["b1", "b2"] and learner.evicted == 1
@@ -192,9 +192,39 @@ def test_compressed_learner_and_shared_fits(s2_setup):
     plain, small = _memory_learner(), _memory_learner(compress=True)
     plain.memorize(s2_setup["old"].data, "b0")
     small.memorize(s2_setup["old"].data, "b0")
-    assert small.store["b0"].compressed and small.memory_floats == 5 + len(ITEMS) / 4
+    assert small.store["b0"].compressed and small.memory_floats == 5 + len(ITEMS) / 4 + math.ceil(len(ITEMS) / 32)
     assert plain.store["b0"].questions is not small.store["b0"].questions
     plain.store["b0"].questions.clear()  # trimming one learner's copy leaves the shared fit intact
     other = _memory_learner()
     other.memorize(s2_setup["old"].data, "b0")
     assert len(other.store["b0"].questions) == len(ITEMS)
+
+
+def test_ids_cost_a_bitmap_or_an_index_list_whichever_is_smaller():
+    memory = BenchmarkMemory(0.0, 0.1, {f"q{n}": (1.0, 0.04) for n in range(10)}, universe=3200)
+    assert memory.id_floats(10) == 10 and memory.floats == 2 + 20 + 10  # 10 indices < 100-float bitmap
+    big = BenchmarkMemory(0.0, 0.1, {f"q{n}": (1.0, 0.04) for n in range(500)}, universe=3200)
+    assert big.floats == 2 + 1000 + 100 and compress(big).floats == 5 + 125 + 100
+    assert keep_top(big, 3).floats == 2 + 6 + 3 and big.floats_with(3) == 2 + 6 + 3
+
+
+def test_informative_eviction_counts_the_ids():
+    learner = MemoryLfHL(budget=2 + 2 * 2 + 2, eviction="informative")
+    _store(learner, {"a": BenchmarkMemory(0.0, 0.1, {"q0": (3.0, 0.0), "q1": (2.0, 0.0), "q2": (0.1, 0.0)},
+                                          universe=1000)})
+    assert list(learner.store["a"].questions) == ["q0", "q1"] and learner.memory_floats == 8
+
+
+def test_memory_uses_each_systems_own_start(s2_setup):
+    """A level fitted on one set of systems must not depend on which system is the reference."""
+    class SubjectStart(PooledOffset):
+        def _logit(self, subject, item):
+            return 0.5 if subject.get("normalized_name", "").endswith("old0") else -0.5
+
+    learner = MemoryLfHL()
+    learner.model, learner.bank = SubjectStart(level=0.0, tau=1.5, sigma=0.75, share=0.8, item_sigma=1.5), KalmanBank()
+    memory = learner._fit_memory(s2_setup["old"].data, "b0")
+    plain = _memory_learner()._fit_memory(s2_setup["old"].data, "b0")
+    # Own starts: -0.5 on 2 systems, +0.5 on 1 (mean -1/6), so the level moves up by about 1/6.
+    # With one reference system (old0, +0.5) for every row it would move down by about 0.5.
+    assert 0.05 < memory.level_mean - plain.level_mean < 0.3

@@ -266,7 +266,7 @@ benchmarks, and the number of folds or seeds that improve, as in the report.
 |---|---|---|---|---|
 | A | Online empirical Bayes | A sequential update of the starting level ℓ (Kalman bank) follows the drift and gets the budget-0 gain of Refit LfHL without keeping data | Up to Refit's −.0016 | Dev result: −.0012 alone, −.0015 with B (section 10) |
 | B | Test-time adaptation in one run | The `labeled` list contains other benchmarks of the same run. They can set the base level ℓ, which replaces the hand-set 0.35 | Small to medium on shifted data, from budget 1 only | Dev result: −.0004 alone, −.0002 on top of A (section 10) |
-| C | Persistent memory | Memories of benchmark level and question shifts give better priors than N(0, ·) when a benchmark comes back. System identity and family memories: later | None in S1 (C = A + B there), large in S2 | Dev result: −.0638 in S2 (section 10); memory policies in progress (7.4) |
+| C | Persistent memory | Memories of benchmark level and question shifts give better priors than N(0, ·) when a benchmark comes back. System identity and family memories: later | None in S1 (C = A + B there), large in S2 | Dev result: −.0642 in S2; 97% of it with 12% of the memory (7.4); revisits (7.5) |
 | D | Continual meta-learned predictor | A neural process or set transformer, trained as a residual on LfHL with replay or EWC | Unknown; risk that it only copies LfHL | Not started |
 | E | Acquisition bandit | A policy that buys questions other systems also buy makes question shifts active more often | Small to medium with pooling | Not started |
 
@@ -347,6 +347,13 @@ most 30 systems, the most active, and 3,000 questions) and keeps:
 - the benchmark level: mean and variance of β_b;
 - for each question: the shift m_q and its variance s_q.
 
+Each row of the memory fit starts from the start logit of its own system, as
+at prediction time. (Before C extension 2, every row used the start of one
+reference system. The start logit is a system part plus a question part, and
+the system part varies by 0.1–0.2 logit within a benchmark, so the remembered
+level kept the reference system's offset, and memories fitted on different
+systems were not comparable.)
+
 The memory fit has no tag columns: with many systems for each question, the
 question shift absorbs the tag effects, and tag columns make the fit very
 slow. When b comes back with new systems, the memory is an informed prior:
@@ -356,7 +363,8 @@ changes), and s_q is added to the predictive variance. On a benchmark without
 memory, the learner is exactly A + B.
 
 **Budget (`--budget <floats>`).** The memory keeps 2 + 2 × (number of
-questions) floats for each benchmark. When the total is more than the budget,
+questions) floats for each benchmark, plus the cost of the question ids
+(section 7.4). When the total is more than the budget,
 the oldest benchmark is removed (FIFO). This makes forgetting measurable: BWT
 as a function of the budget and of the time since the benchmark was observed.
 Section 7.4 replaces FIFO with better policies.
@@ -386,7 +394,32 @@ their new systems get no memory at all.
 With `informative` and `spread`, a whole benchmark goes (FIFO) only when no
 question shifts are left. A removed question shift does not come back. The
 level of a benchmark is kept as long as possible, because it is only 2 floats.
-Floats count the stored values; question ids are not counted.
+
+**Question ids.** The memory must also store which questions it keeps. It
+uses a bitmap over the benchmark's question list (1 bit for each question,
+n_b / 32 floats) or a list of 32-bit indices (1 float for each kept question),
+whichever is smaller (`BenchmarkMemory.id_floats`).
+
+**Result with ids and own starts** (`runs/cl/s2/20261122-220842_s2_eviction_sweep_ids`, M = 2).
+Share of the unlimited end gain (−.0642) that is kept. The full memory is now
+434k floats with ids (105k compressed: 47.6k of codes and 57.8k of ids).
+
+| Floats (share of 434k) | `fifo` | `informative` | `spread` | `informative` + 8-bit | `spread` + 8-bit |
+|---|---|---|---|---|---|
+| 12.5k (2.9%) | 10% | 45% | 50% | 62% | **72%** |
+| 25k (5.8%) | 10% | 56% | 65% | 81% | **84%** |
+| 50k (11.5%) | 21% | 71% | 77% | 96% | **97%** |
+
+- With ids counted, compression saves 4 times (434k to 105k), not 8 times.
+  Its gain at a fixed budget is still large: 62–72% against 45–50% at 12.5k.
+- `spread` is ahead of `informative` at every budget (on 18–21 of 29
+  benchmarks), but no single difference is significant (for example, 8-bit at
+  12.5k: −.0061 [−.0225, +.0127]).
+- Own starts against one reference start (unlimited memory, end, M = 2):
+  −.0004 [−.0016, +.0008]. The fix is for correctness and for section 7.5;
+  it does not change the S2 result.
+- Recommended default: `spread` + 8-bit. About 50k floats (12% of the full
+  memory) keep 97% of the gain.
 
 **Learner names.** `run_s2.py` takes
 `memory_lfhl[@<budget>][:fifo|informative|spread][:compress]`, for example
@@ -398,7 +431,7 @@ all learners (class cache `MemoryLfHL._remembered`).
 learner, the floats kept at the end, C − Frozen at the end and after observe
 (M = 2), and the share of the unlimited end gain that is kept.
 
-**Result** (`runs/cl/s2/20261122-180507_s2_eviction_sweep`, M = 2). Share of
+**Result, before ids and own starts** (`runs/cl/s2/20261122-180507_s2_eviction_sweep`, M = 2). Share of
 the unlimited end gain (−.0638) that is kept. The full memory is 376k floats
 (47.6k compressed).
 
@@ -430,7 +463,105 @@ the unlimited end gain (−.0638) that is kept. The full memory is 376k floats
    12.5k is 60k (11%, not 3%): compression saves 2.4 times, not 8 times. A
    bitmap over the benchmark's question list (1 bit for each question) makes
    the id cost small again. The policies without compression keep few
-   questions, so their share changes little (3.3% at 12.5k).
+   questions, so their share changes little (3.3% at 12.5k). The budget now
+   counts the ids (bitmap or index list).
+
+### 7.5 Extension 2 of C: memories that must change (`waves.py`)
+
+**Problem.** In S2, a benchmark comes back once, and its questions keep the
+same difficulty. The memory never has to change, so S2 cannot show
+staleness. In practice a benchmark comes back many times, with stronger
+systems each time, and the questions that are hard can change (for example,
+when the benchmark saturates).
+
+**Protocol (`scripts/cl/run_waves.py`).** Each system of a development
+benchmark goes to a wave by its release date. The cuts are the earliest dates
+with 1/3 and 2/3 of the dated scoreable pairs before them (`wave_cuts`):
+2024-03-08 and 2024-07-31. Undated systems are in wave 0. Systems per wave,
+all benchmarks: 8,258 / 491 / 932. `run_waves.py --build` makes four views in
+`payload/cl/dev_waves/`: `upto0`, `upto1` (all systems up to that wave) and
+`only1`, `only2` (the systems of that wave only).
+
+- Pass 0: `start` on the warm-up and `observe` of every step, wave 0 only.
+- Pass w = 1, 2: for each run of 5 benchmarks (warm-up first, then the steps),
+  score the wave-w systems (phase `wave<w>`) with the memory as it is, then
+  `observe` the run with the wave-w systems only.
+- A learner of memory class `all` observes all systems up to wave w instead.
+
+So wave 1 measures a memory of wave 0; wave 2 measures what the learner does
+with a second visit.
+
+**Revisit policies (`MemoryLfHL(revisit=...)`).**
+
+| Policy | When a remembered benchmark is observed again | CL role |
+|---|---|---|
+| `keep` | Nothing changes | All stability |
+| `replace` (default) | The new fit replaces the memory | All plasticity |
+| `consolidate` | Precision-weighted mean of old and new, question by question and for the level (`merge`) | Assumes nothing changes |
+| `decay` | As `consolidate`, but the old variances grow by q first: a random walk of each shift between visits. q is learned by moment matching over the shared questions: E[(m_new − m_old)²] = s_old + s_new + q, starting from q = 0 with the weight of 100 questions (`drift_moments`); the level has its own q | Stability–plasticity set by the data |
+| `memory_lfhl_all` | Refits the memory on all labels seen so far (memory class `all`) | Reference |
+
+Questions only in the new fit are added; questions only in the old memory are
+kept (with `decay`, with the larger variance). Budgets and compression apply
+after the update. In S2 each benchmark is observed once, so the policy does
+not change S2 results.
+
+**Learner names.** Add the policy as a flag:
+`memory_lfhl@25000:informative:compress:decay`. Flags may come in any order
+(`registry.parse_spec`).
+
+**Result** (`runs/cl/waves/20261122-205915_waves_revisit`, M = 2; wave 1: 201
+pairs on 49 benchmarks, wave 2: 188 pairs on 36 benchmarks).
+
+| Learner | Wave 1 − Frozen | Wave 2 − Frozen |
+|---|---|---|
+| A + B (no memory) | +.0000 [−.0004, +.0005] | +.0003 [−.0007, +.0013] |
+| `keep` | −.0309 [−.0413, −.0209] | −.0371 [−.0541, −.0230] |
+| `consolidate` | same as `keep` | −.0533 [−.0667, −.0415] |
+| `decay` (q learned) | same as `keep` | −.0542 [−.0674, −.0428] |
+| `replace` | same as `keep` | −.0559 [−.0692, −.0436] |
+| `memory_lfhl_all` (keeps all labels) | −.0310 | **−.0587** [−.0730, −.0458] |
+| `@25000:informative:compress:decay` | −.0227 | −.0417 [−.0557, −.0298] |
+
+Paired at wave 2 (M = 2):
+
+| Comparison | Difference | Better on |
+|---|---|---|
+| `replace` − `keep` | −.0188 [−.0291, −.0091] | 19/36 |
+| `decay` − `keep` | −.0170 [−.0254, −.0093] | 21/36 |
+| `decay` − `consolidate` | −.0008 [−.0018, −.0001] | 9/36 |
+| `decay` − `replace` | +.0017 [−.0014, +.0050] | 9/36 |
+| `memory_lfhl_all` − `replace` | −.0027 [−.0058, +.0001] | 18/36 |
+| `memory_lfhl_all` − `decay` | −.0045 [−.0072, −.0017] | 19/36 |
+
+1. **Memories go stale.** A memory that is never updated loses about a third
+   of its value by the second visit: `keep` −.037 against −.054 to −.059 for
+   the policies that update. Every update policy is much better than `keep`.
+2. **The level drifts; by the moment test, the question shifts do not.**
+   Learned q: 0 for the question shifts during the whole run; 1.08 (after 27
+   revisits) then 0.49 (end) for the level. So `decay` is `consolidate` plus a
+   fresh level, and that gives a small but significant gain over
+   `consolidate` (−.0008).
+3. **But `replace` is as good as `decay` or a little better** (+.0017, interval
+   includes 0), although it uses only the newest systems. If the question
+   shifts were truly stable, consolidation should win. Probable cause: the
+   moment test trusts the fitted variances s_q. If the old memory is more
+   wrong than s_q says (for example, because question difficulty depends on
+   how strong the system is), the test sees "no drift" and consolidation keeps
+   too much of the old memory.
+4. **Keeping all labels is still best** (−.0587). It beats `decay` by −.0045
+   (significant) and `replace` by −.0027 (borderline). That is the cost of not
+   keeping data; it is smaller than the cost of never updating (−.019).
+5. **With a 25k budget** (with ids, about 5% of the full memory), `decay`
+   keeps 77% of the unlimited `decay` gain at wave 2.
+6. A + B gives nothing here: the start level does not drift between waves of
+   the same benchmark.
+
+**Next step for this extension.** Learn q by predictive score, not by
+moments: a bank of q values weighted by how well each one predicted the new
+fit (the same method as direction A's Kalman bank), for the level and for the
+question shifts. This does not trust s_q. A q that is too small then loses
+to a larger one when the old memory is wrong.
 
 ## 8. Code layout
 
@@ -486,3 +617,5 @@ Reuse the existing harness. Do not copy it:
 | 2026-11-22 | `cl/main`, C (uncommitted) | `run_s2.py --learners frozen_lfhl drift_run_lfhl memory_lfhl --run-size 5` | `runs/cl/s2/20261122-145353_s2_chronological_r5_frozen_lfhl_drift_run_lfhl_memory_lfhl` | Dev S2, 120 new-system pairs on 29 benchmarks. ALC after observe (M = 2): Frozen .2020, A + B .2006, C .1382. C − Frozen: −.0638 [−.0815, −.0457], better on 26/29 benchmarks. Memory gain (after − before, 72 stream pairs): C −.0598, A + B −.0003. BWT (end − after): C .0000 (no budget), A + B +.0010 (its drift moved on). C at B0: .1459 against .2355 for Frozen. Memory at the end: 376k floats for 109 benchmarks; updates 0.1–2.5 s each | C gives a large gain when a benchmark comes back: about 40 times the S1 gains. With no budget nothing is forgotten. A + B shows a small plasticity cost (BWT +.0010). Next: budget sweep |
 | 2026-11-22 | `cl/main`, C (uncommitted) | `run_s2.py --learners frozen_lfhl memory_lfhl@25000 memory_lfhl@50000 memory_lfhl@100000 memory_lfhl@200000 --run-size 5` | `runs/cl/s2/20261122-150853_s2_budget_sweep` | FIFO eviction, budget as share of the full memory (376k floats): 7%, 13%, 27%, 53%. C − Frozen at the end (M = 2): −.0074 [−.0224, +.0022], −.0160 [−.0340, +.0008], −.0202 [−.0389, −.0018], −.0228 [−.0410, −.0052]; no budget: −.0638. Gain kept at the end: 12%, 25%, 32%, 36%. Fresh memory (after, stream benchmarks): −.060 at every budget | FIFO forgets whole old benchmarks: the gain kept grows about in proportion to the memory, and even 53% of the memory keeps only 36% of the gain. Next: eviction that keeps the informative questions of every benchmark (section 7.3, extension 1) |
 | 2026-11-22 | `cl/main`, C extension 1 (uncommitted) | `run_s2.py --learners frozen_lfhl memory_lfhl memory_lfhl:compress memory_lfhl@{12500,25000,50000,100000}:{fifo,informative,spread}[:compress] --run-size 5`; `memory_curve.py` | `runs/cl/s2/20261122-180507_s2_eviction_sweep` | 27 learners, one shared fit. Share of the unlimited end gain kept (M = 2) at 12.5k / 25k / 50k / 100k floats: FIFO 11 / 12 / 25 / 32%; `informative` 49 / 62 / 75 / 92%; `spread` 56 / 70 / 80 / 90%; with 8-bit codes `informative` 91 / 98 / 100 / 100%, `spread` 89 / 99 / 100 / 100%. Compressed unlimited memory: −.0638 at 47.6k floats (full: 376k). 8-bit `informative` at 12.5k: −.0581 [−.0739, −.0418], better on 26/29 benchmarks. Run time 2 h (one fit for each benchmark instead of one for each learner) | Choosing what to keep, plus compression, removes almost all of FIFO's forgetting: 91% of the gain with 3% of the memory. `spread` and `informative` are not different (intervals include 0). Question ids are not counted: with 32-bit ids, 8-bit `informative` at 12.5k is 11% of the memory, not 3%. Next: extension 2 (freshness: memories that change when the benchmark changes) |
+| 2026-11-22 | `cl/main`, C extension 2 (uncommitted) | `run_waves.py --build`; `run_waves.py --run-size 5 --learners frozen_lfhl drift_run_lfhl memory_lfhl:keep memory_lfhl:replace memory_lfhl:consolidate memory_lfhl:decay memory_lfhl_all memory_lfhl@25000:informative:compress:decay` | `runs/cl/waves/20261122-205915_waves_revisit` | Three waves of systems (cuts 2024-03-08, 2024-07-31). Wave 2 − Frozen (M = 2): `keep` −.0371, `consolidate` −.0533, `decay` −.0542, `replace` −.0559, all labels −.0587, 25k `decay` −.0417. `replace` − `keep` −.0188 [−.0291, −.0091]; `decay` − `consolidate` −.0008 [−.0018, −.0001]; `decay` − `replace` +.0017 [−.0014, +.0050]; all − `decay` −.0045 [−.0072, −.0017]. Learned q: questions 0, level 0.49. A + B: +.0003. Run time 64 min | Memories go stale (never updating costs −.019). The level drifts; the moment test finds no question drift, but `replace` is not worse than `decay`, so the test probably trusts s_q too much. Next: learn q by predictive score (section 7.5) |
+| 2026-11-22 | `cl/main`, C extension 2 (uncommitted) | `run_s2.py --run-size 5 --learners frozen_lfhl memory_lfhl memory_lfhl:compress memory_lfhl@{12500,25000,50000}:{fifo,informative,spread,informative:compress,spread:compress}`; `memory_curve.py` | `runs/cl/s2/20261122-220842_s2_eviction_sweep_ids` | Rerun of the eviction sweep with question ids in the budget and own starts. Full memory 434k floats (105k compressed). Share of the gain kept at 12.5k / 25k / 50k: FIFO 10 / 10 / 21%; `informative` 45 / 56 / 71%; `spread` 50 / 65 / 77%; 8-bit `informative` 62 / 81 / 96%; 8-bit `spread` 72 / 84 / 97%. `spread` − `informative` is negative at every budget, but no interval excludes 0. Own starts − reference start (unlimited): −.0004 [−.0016, +.0008] | With honest accounting, compression saves 4 times, not 8. Recommended C: `spread` + 8-bit, 97% of the gain at 12% of the memory |
