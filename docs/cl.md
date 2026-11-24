@@ -499,6 +499,7 @@ with a second visit.
 | `replace` (default) | The new fit replaces the memory | All plasticity |
 | `consolidate` | Precision-weighted mean of old and new, question by question and for the level (`merge`) | Assumes nothing changes |
 | `decay` | As `consolidate`, but the old variances grow by q first: a random walk of each shift between visits. q is learned by moment matching over the shared questions: E[(m_new − m_old)²] = s_old + s_new + q, starting from q = 0 with the weight of 100 questions (`drift_moments`); the level has its own q | Stability–plasticity set by the data |
+| `bank` | As `decay`, but q and q_level are chosen on a grid by how well the old memory predicts the new systems' labels (below) | Stability–plasticity set by prediction |
 | `memory_lfhl_all` | Refits the memory on all labels seen so far (memory class `all`) | Reference |
 
 Questions only in the new fit are added; questions only in the old memory are
@@ -557,11 +558,53 @@ Paired at wave 2 (M = 2):
 6. A + B gives nothing here: the start level does not drift between waves of
    the same benchmark.
 
-**Next step for this extension.** Learn q by predictive score, not by
-moments: a bank of q values weighted by how well each one predicted the new
-fit (the same method as direction A's Kalman bank), for the level and for the
-question shifts. This does not trust s_q. A q that is too small then loses
-to a larger one when the old memory is wrong.
+**q bank (`revisit="bank"`).** The moment test compares two fits and trusts
+their variances. The bank tests the old memory against data. When benchmark b
+comes back, the learner has the labels of the new systems (the rows of the new
+fit). For every pair (q, q_level) on the grid {0, .02, .05, .1, .2, .5, 1, 2,
+5}², it computes the mean log score of these labels under the old memory, with
+the variance of each remembered shift grown by q and the level's by q_level
+(`bank_scores`; probit predictive, plus the systems' own variance). Scores
+add up over all revisits; the pair with the best total sets the merge (`merge`
+with that q and q_level). Questions the old memory lacks get the prior
+variance. The labels are the ones `observe` sees, so no test labels are used.
+
+**Result of the bank** (`runs/cl/waves/20261123-181415_waves_bank`, wave 2, M = 2).
+
+| Learner | Wave 2 − Frozen |
+|---|---|
+| `bank` | −.0535 [−.0668, −.0417] |
+| `decay` | −.0542 |
+| `replace` | −.0559 |
+| `memory_lfhl_all` | −.0587 |
+| `@50000:spread:compress:bank` | −.0515 |
+| `@50000:spread:compress:replace` | −.0542 |
+
+| Comparison | Difference | Better on |
+|---|---|---|
+| `bank` − `decay` | +.0007 [+.0001, +.0014] | 5/36 |
+| `bank` − `replace` | +.0024 [−.0008, +.0059] | 7/36 |
+| `memory_lfhl_all` − `bank` | −.0052 [−.0078, −.0027] | 23/36 |
+| 50k `bank` − 50k `replace` | +.0028 [−.0002, +.0060] | 6/36 |
+
+1. **The bank also chooses q = 0 for the question shifts**, at every revisit.
+   q_level goes from 1.0 (first revisits) to 0.05 (end). So the labels agree
+   with the moment test: the old memory, as it is, predicts the new systems'
+   labels best. It is not over-confident.
+2. **The bank does not beat `replace`, and is a little worse than `decay`.**
+3. **Interpretation: relevance, not uncertainty.** q can only make the old
+   memory less certain. With probit predictions, a larger variance only moves
+   every prediction toward 0.5, and that costs log score unless the memory is
+   badly wrong. The old memory is not badly wrong; the newer fit is simply
+   *more relevant* to the next systems (`replace` − `keep`: −.0188), because
+   the next systems are more like the newest ones (question difficulty
+   depends on how strong the system is). A random-walk q cannot express "the
+   newer systems are more like the future ones". Choosing the merge weight by
+   its effect on the *next* visit would, but it needs both memories kept
+   until then (twice the memory).
+4. **Decision: `replace` stays the default revisit policy.** It is the
+   simplest, it keeps no extra state, and no tested policy beats it. The cost
+   of keeping no labels stays at about −.003 to −.005 (`memory_lfhl_all`).
 
 ## 8. Code layout
 
@@ -619,3 +662,4 @@ Reuse the existing harness. Do not copy it:
 | 2026-11-22 | `cl/main`, C extension 1 (uncommitted) | `run_s2.py --learners frozen_lfhl memory_lfhl memory_lfhl:compress memory_lfhl@{12500,25000,50000,100000}:{fifo,informative,spread}[:compress] --run-size 5`; `memory_curve.py` | `runs/cl/s2/20261122-180507_s2_eviction_sweep` | 27 learners, one shared fit. Share of the unlimited end gain kept (M = 2) at 12.5k / 25k / 50k / 100k floats: FIFO 11 / 12 / 25 / 32%; `informative` 49 / 62 / 75 / 92%; `spread` 56 / 70 / 80 / 90%; with 8-bit codes `informative` 91 / 98 / 100 / 100%, `spread` 89 / 99 / 100 / 100%. Compressed unlimited memory: −.0638 at 47.6k floats (full: 376k). 8-bit `informative` at 12.5k: −.0581 [−.0739, −.0418], better on 26/29 benchmarks. Run time 2 h (one fit for each benchmark instead of one for each learner) | Choosing what to keep, plus compression, removes almost all of FIFO's forgetting: 91% of the gain with 3% of the memory. `spread` and `informative` are not different (intervals include 0). Question ids are not counted: with 32-bit ids, 8-bit `informative` at 12.5k is 11% of the memory, not 3%. Next: extension 2 (freshness: memories that change when the benchmark changes) |
 | 2026-11-22 | `cl/main`, C extension 2 (uncommitted) | `run_waves.py --build`; `run_waves.py --run-size 5 --learners frozen_lfhl drift_run_lfhl memory_lfhl:keep memory_lfhl:replace memory_lfhl:consolidate memory_lfhl:decay memory_lfhl_all memory_lfhl@25000:informative:compress:decay` | `runs/cl/waves/20261122-205915_waves_revisit` | Three waves of systems (cuts 2024-03-08, 2024-07-31). Wave 2 − Frozen (M = 2): `keep` −.0371, `consolidate` −.0533, `decay` −.0542, `replace` −.0559, all labels −.0587, 25k `decay` −.0417. `replace` − `keep` −.0188 [−.0291, −.0091]; `decay` − `consolidate` −.0008 [−.0018, −.0001]; `decay` − `replace` +.0017 [−.0014, +.0050]; all − `decay` −.0045 [−.0072, −.0017]. Learned q: questions 0, level 0.49. A + B: +.0003. Run time 64 min | Memories go stale (never updating costs −.019). The level drifts; the moment test finds no question drift, but `replace` is not worse than `decay`, so the test probably trusts s_q too much. Next: learn q by predictive score (section 7.5) |
 | 2026-11-22 | `cl/main`, C extension 2 (uncommitted) | `run_s2.py --run-size 5 --learners frozen_lfhl memory_lfhl memory_lfhl:compress memory_lfhl@{12500,25000,50000}:{fifo,informative,spread,informative:compress,spread:compress}`; `memory_curve.py` | `runs/cl/s2/20261122-220842_s2_eviction_sweep_ids` | Rerun of the eviction sweep with question ids in the budget and own starts. Full memory 434k floats (105k compressed). Share of the gain kept at 12.5k / 25k / 50k: FIFO 10 / 10 / 21%; `informative` 45 / 56 / 71%; `spread` 50 / 65 / 77%; 8-bit `informative` 62 / 81 / 96%; 8-bit `spread` 72 / 84 / 97%. `spread` − `informative` is negative at every budget, but no interval excludes 0. Own starts − reference start (unlimited): −.0004 [−.0016, +.0008] | With honest accounting, compression saves 4 times, not 8. Recommended C: `spread` + 8-bit, 97% of the gain at 12% of the memory |
+| 2026-11-23 | `cl/main`, C extension 2 q bank (uncommitted) | `run_waves.py --run-size 5 --learners frozen_lfhl memory_lfhl:replace memory_lfhl:decay memory_lfhl:bank memory_lfhl_all memory_lfhl@50000:spread:compress:replace memory_lfhl@50000:spread:compress:bank` | `runs/cl/waves/20261123-181415_waves_bank` | Wave 2 − Frozen (M = 2): `bank` −.0535, `decay` −.0542, `replace` −.0559, all labels −.0587; 50k 8-bit `spread`: `bank` −.0515, `replace` −.0542. `bank` − `decay` +.0007 [+.0001, +.0014]; `bank` − `replace` +.0024 [−.0008, +.0059]; all − `bank` −.0052 [−.0078, −.0027]. Bank choice: q = 0 for questions at every revisit; q_level 1.0 then 0.05. Run time 23 min | Negative result: the labels also say the old memory is not over-confident, so a variance q cannot help. The newer fit is more relevant, not more certain. `replace` stays the default |

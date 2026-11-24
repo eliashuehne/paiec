@@ -6,13 +6,14 @@ import json
 import math
 import uuid
 
+import numpy as np
 import pandas as pd
 import pytest
 
 from paiec.cl.dataview import build_view
 from paiec.cl.holdout import Holdout
 from paiec.cl.learners import FrozenLfHL, MemoryLfHL, PooledMemoryLfHL
-from paiec.cl.learners.memory import BenchmarkMemory, combine, drift_moments, merge
+from paiec.cl.learners.memory import Q_BANK, BenchmarkMemory, FitRows, bank_scores, combine, drift_moments, merge
 from paiec.cl.metrics import pair_alc
 from paiec.cl.registry import build_spec, parse_spec
 from paiec.cl.streams import Stream
@@ -65,12 +66,13 @@ class Scripted(MemoryLfHL):
     """A memory learner whose fits are given by data root (no data needed)."""
 
     fits: dict = {}
+    rows: dict = {}
 
     def _fingerprint(self):
         return "scripted"
 
     def _fit_memory(self, data_root, benchmark):
-        return self.fits[data_root]
+        return self.fits[data_root], self.rows.get(data_root)
 
 
 def _revisit(policy, **options):
@@ -94,6 +96,39 @@ def test_revisit_policies():
     assert fixed.current_q == (10.0, 10.0) and fixed.store["x"].questions["a"][0] < -0.95
     with pytest.raises(ValueError):
         MemoryLfHL(revisit="forget")
+
+
+def _rows(signs, repeats=20):
+    """Labels: question k is answered correctly when signs[k] > 0, by ``repeats`` systems."""
+    questions = [f"q{k}" for k in range(len(signs))] * repeats
+    labels = np.array([float(signs[int(q[1:])] > 0) for q in questions])
+    return FitRows(np.zeros(len(questions)), questions, labels)
+
+
+def test_bank_scores_prefer_small_q_for_a_good_memory_and_large_q_for_a_stale_one():
+    signs = [1, -1] * 10
+    good = memory({f"q{k}": (2.0 * s, 0.05) for k, s in enumerate(signs)})
+    stale = memory({f"q{k}": (-2.0 * s, 0.05) for k, s in enumerate(signs)})
+    for old, best in ((good, 0.0), (stale, max(Q_BANK))):
+        scores = bank_scores(old, _rows(signs), own_variance=0.1, item_variance=1.0)
+        assert scores.shape == (len(Q_BANK), len(Q_BANK))
+        assert Q_BANK[np.unravel_index(np.argmax(scores), scores.shape)[0]] == best
+
+
+def test_bank_revisit_learns_to_trust_the_new_fit_when_the_old_memory_is_wrong():
+    first, second = str(uuid.uuid4()), str(uuid.uuid4())
+    signs = [1, -1] * 10
+    Scripted.fits = {first: memory({f"q{k}": (-2.0 * s, 0.05) for k, s in enumerate(signs)}),
+                     second: memory({f"q{k}": (2.0 * s, 0.05) for k, s in enumerate(signs)})}
+    Scripted.rows = {second: _rows(signs)}
+    learner = Scripted(revisit="bank")
+    learner.model = lfhl()
+    assert learner.current_q == (0.0, 0.0)
+    learner.memorize(first, "x")
+    learner.memorize(second, "x")
+    assert learner.bank_updates == 1 and learner.current_q[0] == max(Q_BANK)
+    assert learner.store["x"].questions["q0"][0] > 1.9  # almost all weight on the new fit
+    Scripted.rows = {}
 
 
 def test_specs_parse_flags_in_any_order():
@@ -162,6 +197,7 @@ def test_wave_stream_scores_each_wave_before_observing_it(wave_setup):
         "replace": MemoryLfHL(fit=lambda root, b: lfhl(), revisit="replace"),
         "consolidate": MemoryLfHL(fit=lambda root, b: lfhl(), revisit="consolidate"),
         "decay": MemoryLfHL(fit=lambda root, b: lfhl(), revisit="decay"),
+        "bank": MemoryLfHL(fit=lambda root, b: lfhl(), revisit="bank"),
         "all": PooledMemoryLfHL(fit=lambda root, b: lfhl()),
     }
     run_dir = run_wave_stream(learners, wave_setup["view"], wave_setup["views"], wave_setup["split"], stream,
@@ -176,4 +212,6 @@ def test_wave_stream_scores_each_wave_before_observing_it(wave_setup):
     # Wave 2: the questions are the same as in wave 1, so the newest memory is the best one.
     assert alc["replace", "wave2"] < alc["decay", "wave2"] < alc["consolidate", "wave2"] < alc["keep", "wave2"]
     assert alc["replace", "wave2"] < alc["frozen", "wave2"]
+    assert alc["bank", "wave2"] < alc["decay", "wave2"]  # the labels show the old memory is wrong
+    assert learners["bank"].current_q[0] > learners["decay"].current_q[0]
     assert learners["decay"].current_q[0] > 0.1 and learners["keep"].revisits == 8

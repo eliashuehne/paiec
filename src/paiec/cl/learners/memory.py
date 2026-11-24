@@ -37,7 +37,11 @@ systems (docs/cl.md, section 7.5):
   the level and the question shifts never changed;
 * ``decay``: the same, but the old variances grow by q first (a random walk
   of the shifts between visits). ``decay_q`` fixes q; ``None`` learns it from
-  the data by moment matching: E[(m_new - m_old)^2] = s_old + s_new + q.
+  the data by moment matching: E[(m_new - m_old)^2] = s_old + s_new + q;
+* ``bank``: as ``decay``, but q (questions) and q_level are chosen on a grid by
+  how well the old memory, with its variances grown by q, predicts the labels
+  of the new systems (mean log score over all revisits so far). This tests
+  the old memory against data, not against the fitted variances.
 
 Floats also count which questions are kept: a bitmap over the benchmark's
 question list (1 bit for each question) or a list of 32-bit indices, whichever
@@ -66,7 +70,36 @@ from .drift import DriftLfHL
 from .static import model_state
 
 EVICTIONS = ("fifo", "informative", "spread")
-REVISITS = ("replace", "keep", "consolidate", "decay")
+REVISITS = ("replace", "keep", "consolidate", "decay", "bank")
+Q_BANK = (0.0, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0)
+
+
+@dataclass
+class FitRows:
+    """The labels a memory was fitted on: one row per (system, question)."""
+
+    starts: np.ndarray
+    questions: list
+    labels: np.ndarray
+
+
+def bank_scores(old: "BenchmarkMemory", rows: FitRows, own_variance: float, item_variance: float,
+                grid: tuple = Q_BANK) -> np.ndarray:
+    """Mean log score of ``rows`` under ``old`` for every (q, q_level) on ``grid`` (rows x columns).
+
+    The probit predictive of each label uses the remembered level and shift; q grows the variance of
+    remembered shifts, q_level the level's. Questions the memory lacks get the prior variance.
+    """
+    known = np.array([q in old.questions for q in rows.questions])
+    shift = np.array([old.questions.get(q, (0.0, 0.0))[0] for q in rows.questions])
+    shift_variance = np.array([old.questions[q][1] if k else item_variance for q, k in zip(rows.questions, known)])
+    mean = rows.starts + old.level_mean + shift
+    grid = np.asarray(grid, dtype=float)
+    variance = (old.level_variance + own_variance + shift_variance)[None, None, :] \
+        + grid[:, None, None] * known[None, None, :] + grid[None, :, None]
+    p = 1.0 / (1.0 + np.exp(-mean / np.sqrt(1.0 + np.pi * variance / 8.0)))
+    p = np.clip(p, 1e-6, 1 - 1e-6)
+    return np.mean(rows.labels * np.log(p) + (1 - rows.labels) * np.log(1 - p), axis=-1)
 CODE_BITS = 8
 
 
@@ -217,6 +250,8 @@ class MemoryLfHL(DriftLfHL):
     q_count: int = field(default=0, init=False)
     level_q_sum: float = field(default=0.0, init=False)
     level_q_count: int = field(default=0, init=False)
+    bank_total: np.ndarray = field(default=None, init=False, repr=False)
+    bank_updates: int = field(default=0, init=False)
     _memory_run: dict = field(default_factory=dict, init=False, repr=False)
 
     # Fits are shared between learners with the same model and data (a sweep of budgets and policies
@@ -241,7 +276,7 @@ class MemoryLfHL(DriftLfHL):
         key = (str(data_root), benchmark, self.max_subjects, self.max_questions, self._fingerprint())
         if key not in self._remembered:
             self._remembered[key] = self._fit_memory(data_root, benchmark)
-        memory = self._remembered[key]
+        memory, rows = self._remembered[key]
         if memory is None:
             return
         memory = replace(memory, questions=dict(memory.questions))  # each learner trims its own copy
@@ -252,6 +287,8 @@ class MemoryLfHL(DriftLfHL):
                 return
             if self.revisit in ("consolidate", "decay"):
                 memory = self._consolidate(old, memory)
+            elif self.revisit == "bank":
+                memory = merge(old, memory, *self._bank_choice(old, rows))
         self.store[benchmark] = compress(memory) if self.compress else memory
         self.store.move_to_end(benchmark)
         self._enforce_budget()
@@ -264,9 +301,27 @@ class MemoryLfHL(DriftLfHL):
         self.level_q_sum, self.level_q_count = self.level_q_sum + level, self.level_q_count + 1
         return merge(old, new, *self.current_q)
 
+    def _bank_choice(self, old: BenchmarkMemory, rows: FitRows | None) -> tuple[float, float]:
+        if rows is not None and len(rows.labels):
+            prior = PoolPrior(self.model.tau, self.model.share, 0.0, self.model.item_sigma)
+            scores = bank_scores(old, rows, prior.own_variance, self.model.item_sigma ** 2)
+            self.bank_total = scores if self.bank_total is None else self.bank_total + scores
+            self.bank_updates += 1
+        return self.bank_q
+
+    @property
+    def bank_q(self) -> tuple[float, float]:
+        """(q, q_level) with the best total log score so far; (0, 0) before any revisit."""
+        if self.bank_total is None:
+            return 0.0, 0.0
+        row, column = np.unravel_index(np.argmax(self.bank_total), self.bank_total.shape)
+        return float(Q_BANK[row]), float(Q_BANK[column])
+
     @property
     def current_q(self) -> tuple[float, float]:
         """Process noise of the question shifts and of the level between two visits."""
+        if self.revisit == "bank":
+            return self.bank_q
         if self.decay_q is not None:
             return self.decay_q, self.decay_q
         weight = self.prior_count * self.prior_q
@@ -274,7 +329,7 @@ class MemoryLfHL(DriftLfHL):
         level_q = (self.prior_q + self.level_q_sum) / (1 + self.level_q_count)
         return max(q, 0.0), max(level_q, 0.0)
 
-    def _fit_memory(self, data_root, benchmark: str) -> BenchmarkMemory | None:
+    def _fit_memory(self, data_root, benchmark: str) -> tuple[BenchmarkMemory | None, FitRows | None]:
         tables = load_benchmark(data_root, benchmark)
         responses = tables.responses[tables.responses["subject_id"].isin(tables.subjects.index)]
         responses = responses.drop_duplicates(["subject_id", "item_id"])
@@ -288,24 +343,27 @@ class MemoryLfHL(DriftLfHL):
         responses = responses[responses["item_id"].isin(questions)]
         subjects = sorted(responses["subject_id"].unique(), key=str)
         if responses.empty:
-            return None
+            return None, None
         records = {s: subject_record(tables.subjects.loc[s]) for s in subjects}
         items = {i: item_record(tables.items.loc[i], benchmark) for i in questions}
         model = self.model
         # Each system's own start, as at prediction time: the remembered level and shifts are then
         # relative to the start of whichever system is predicted, and memories fitted on different
         # systems (section 7.5) are comparable.
+        starts = [model._logit(records[s], items[i]) for s, i in zip(responses["subject_id"], responses["item_id"])]
+        keys = [item_key(items[i]) for i in responses["item_id"]]
+        labels = responses["label"].to_numpy(dtype=float)
         memory = remember(
-            [model._logit(records[s], items[i]) for s, i in zip(responses["subject_id"], responses["item_id"])],
+            starts,
             [subject_key(records[s]) for s in responses["subject_id"]],
             [parse_tags(items[i]["item_features"]) for i in responses["item_id"]],
-            [item_key(items[i]) for i in responses["item_id"]],
-            responses["label"].to_numpy(dtype=float),
+            keys,
+            labels,
             # No tag columns: with many systems per question, the question shift absorbs tag effects,
             # and tag columns would make this fit (systems x questions rows) very slow.
             PoolPrior(model.tau, model.share, 0.0, model.item_sigma),
         )
-        return replace(memory, universe=len(tables.items))
+        return replace(memory, universe=len(tables.items)), FitRows(np.asarray(starts), keys, labels)
 
     # --- the budget -------------------------------------------------------------
 
@@ -435,6 +493,6 @@ class PooledMemoryLfHL(MemoryLfHL):
     memory: ClassVar[str] = "all"
 
 
-__all__ = ["EVICTIONS", "PooledMemoryLfHL", "REVISITS", "BenchmarkMemory", "MemoryLfHL", "combine", "compress", "drift_moments",
+__all__ = ["Q_BANK", "FitRows", "bank_scores", "EVICTIONS", "PooledMemoryLfHL", "REVISITS", "BenchmarkMemory", "MemoryLfHL", "combine", "compress", "drift_moments",
            "merge", "informed_prior", "keep_top",
            "question_value", "remember"]

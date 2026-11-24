@@ -223,8 +223,8 @@ def test_memory_uses_each_systems_own_start(s2_setup):
 
     learner = MemoryLfHL()
     learner.model, learner.bank = SubjectStart(level=0.0, tau=1.5, sigma=0.75, share=0.8, item_sigma=1.5), KalmanBank()
-    memory = learner._fit_memory(s2_setup["old"].data, "b0")
-    plain = _memory_learner()._fit_memory(s2_setup["old"].data, "b0")
+    memory, _ = learner._fit_memory(s2_setup["old"].data, "b0")
+    plain, _ = _memory_learner()._fit_memory(s2_setup["old"].data, "b0")
     # Own starts: -0.5 on 2 systems, +0.5 on 1 (mean -1/6), so the level moves up by about 1/6.
     # With one reference system (old0, +0.5) for every row it would move down by about 0.5.
     assert 0.05 < memory.level_mean - plain.level_mean < 0.3
