@@ -187,5 +187,114 @@ def lfhl_variants(predictor, start: float = 0.35) -> list[Variant]:
     ]
 
 
-__all__ = ["FINAL_LOG", "SCENARIOS", "lfhl_variants", "run_final", "scenario_pairs", "score_pairs",
+# --- continual learners --------------------------------------------------------
+
+
+def run_final_stream(
+    holdout: Holdout,
+    view: DevView,
+    full: DevView,
+    stream,
+    learners: dict,
+    *,
+    final: bool,
+    pool_sizes: Sequence[str] = ("1", "2", "5", "all"),
+    run_size: int = 5,
+    max_pairs: int = 20,
+    evaluation_items: int = 200,
+    seed: int = 0,
+    name: str = "final_stream",
+    note: str = "",
+    out_dir: Path = FINAL_DIR,
+    log_path: Path = FINAL_LOG,
+    log=print,
+) -> tuple[pd.DataFrame, pd.DataFrame, Path]:
+    """Continual learners on the held-out test (docs/cl.md, section 2.3 and section 10).
+
+    1. Every learner starts on ``stream.warmup`` and observes every development step (no scores).
+    2. S2: the sealed new systems of development benchmarks are scored (mixed runs of ``run_size``).
+    3. S1: the sealed benchmarks, by date (family units), in runs of ``run_size``: each run is scored,
+       then observed from the full data, so a learner may adapt to earlier sealed benchmarks only.
+    """
+    from .contracts import TaskData
+    from .dataview import subset_view
+    from .evaluation import score_mixed
+    from .holdout import known_date, read_benchmark_meta
+
+    sealed_pairs = [(b, s) for b, subjects in holdout.sealed_subjects.items() for s in subjects]
+    try:
+        require_unsealed(holdout, holdout.sealed_benchmarks, sealed_pairs, final=final)
+    except SealedDataError as error:
+        raise SealedDataError(f"refusing to score the held-out test: {error}") from None
+    require_unsealed(holdout, [*stream.warmup, *stream.steps])
+
+    sealed_dates = read_benchmark_meta(full.data, holdout.sealed_benchmarks)["release_date"].to_dict()
+    s1_order = tuple(sorted(holdout.sealed_benchmarks, key=lambda b: (
+        not known_date(sealed_dates.get(b)), sealed_dates.get(b) if known_date(sealed_dates.get(b)) else 0, b)))
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    run_dir = out_dir / f"{stamp}_{name}"
+    run_dir.mkdir(parents=True)
+    config = {
+        "name": name, "note": note, "git": git_state(), "holdout_sha256": holdout.sha256,
+        "view": str(view.data), "data": str(full.data), "pool_sizes": list(pool_sizes), "run_size": run_size,
+        "max_pairs": max_pairs, "evaluation_items": evaluation_items, "seed": seed,
+        "learners": {n: {"class": type(l).__name__, "memory": l.memory} for n, l in learners.items()},
+        "stream": stream.to_dict(), "s1_order": list(s1_order),
+    }
+    (run_dir / "config.json").write_text(json.dumps(config, indent=2, default=str))
+    _log(log_path, {"event": "started", "run": str(run_dir), **{k: v for k, v in config.items() if k != "stream"}})
+
+    started = time.time()
+    warmup = TaskData(tuple(stream.warmup), subset_view(view, stream.warmup))
+    for learner in learners.values():
+        learner.start(warmup)
+    for number, benchmark in enumerate(stream.steps):
+        task = TaskData((benchmark,), subset_view(view, [benchmark]))
+        history = None
+        for learner in learners.values():
+            if learner.memory == "all" and history is None:
+                seen = (*stream.warmup, *stream.steps[: number + 1])
+                history = TaskData(tuple(seen), subset_view(view, seen))
+            learner.observe(task, history if learner.memory == "all" else None)
+    log(f"development stream done ({time.time() - started:.0f}s)")
+
+    frames = []
+
+    def score(scenario, pairs, run):
+        if not pairs:
+            return
+        for learner_name, learner in learners.items():
+            frame = score_mixed(learner, pairs, pool_sizes, seed=seed, evaluation_items=evaluation_items)
+            frames.append(frame.assign(variant=learner_name, scenario=scenario, stream_run=run))
+
+    s2 = {b: p for b, p in scenario_pairs(holdout, full.data, "s2", max_pairs).items() if p}
+    s2_order = [b for b in [*stream.warmup, *stream.steps] if b in s2]
+    for run, start in enumerate(range(0, len(s2_order), run_size)):
+        score("s2", {b: s2[b] for b in s2_order[start : start + run_size]}, run)
+    log(f"S2 scored ({time.time() - started:.0f}s)")
+
+    s1 = scenario_pairs(holdout, full.data, "s1", max_pairs)
+    for run, start in enumerate(range(0, len(s1_order), run_size)):
+        names = s1_order[start : start + run_size]
+        score("s1", {b: s1[b] for b in names if s1.get(b)}, run)
+        for benchmark in names:
+            task = TaskData((benchmark,), subset_view(full, [benchmark]))
+            for learner in learners.values():
+                if learner.memory == "all":
+                    continue  # references stay as they were fitted on the development data
+                learner.observe(task, None)
+    log(f"S1 scored ({time.time() - started:.0f}s)")
+
+    table = pd.concat(frames, ignore_index=True)
+    summary = summarise(table)
+    table.to_csv(run_dir / "pairs.csv", index=False)
+    summary.to_csv(run_dir / "summary.csv", index=False)
+    _log(log_path, {
+        "event": "finished", "run": str(run_dir), "name": name, "seconds": round(time.time() - started),
+        "summary": summary[["variant", "scenario", "pool", "ALC", "pairs"]].round(5).to_dict("records"),
+    })
+    return table, summary, run_dir
+
+
+__all__ = ["run_final_stream", "FINAL_LOG", "SCENARIOS", "lfhl_variants", "run_final", "scenario_pairs", "score_pairs",
            "set_start", "summarise"]

@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 from paiec.cl.dataview import build_view
-from paiec.cl.final import lfhl_variants, run_final, scenario_pairs
+from paiec.cl.final import lfhl_variants, run_final, run_final_stream, scenario_pairs
 from paiec.cl.holdout import Holdout, SealedDataError
 from paiec.predictors import ConstantPredictor
 
@@ -117,3 +117,47 @@ def test_lfhl_variants_switch_start_and_clear_caches():
     assert model._posteriors == {} and model._pools == {} and model._labeled is None
     trained(model)
     assert (model.level, model.shift, model.scale) == (0.1, 0.2, 0.75)
+
+
+class Recorder:
+    """A constant learner that records what it observes."""
+
+    memory = "parameters"
+
+    def __init__(self):
+        self.seen, self.scored_after = [], {}
+
+    def start(self, warmup):
+        self.seen += list(warmup.benchmarks)
+
+    def observe(self, task, history):
+        self.seen += list(task.benchmarks)
+
+    def __call__(self, subject, item, labeled):
+        self.scored_after.setdefault(item["benchmark_id"], len(self.seen))
+        return 0.5
+
+    def state(self):
+        return {}
+
+
+def test_final_stream_scores_s2_then_s1_before_observing_it(setup):
+    from paiec.cl.dataview import DevView
+    from paiec.cl.streams import Stream
+
+    (setup.data.parent / "cache").mkdir(exist_ok=True)
+    full = DevView(setup.data.parent, {"revision": REVISION})
+    stream = Stream("chronological", 0, ("plain",), ("old",))
+    learner = Recorder()
+    with pytest.raises(SealedDataError):
+        run_final_stream(setup.holdout, setup.view, full, stream, {"r": learner}, final=False,
+                         out_dir=setup.out, log_path=setup.log)
+    assert not setup.log.exists()
+    table, summary, run_dir = run_final_stream(
+        setup.holdout, setup.view, full, stream, {"r": learner}, final=True, pool_sizes=["1"],
+        out_dir=setup.out, log_path=setup.log, log=lambda *_: None)
+    assert learner.seen == ["plain", "old", "new"]  # the sealed benchmark is observed last
+    assert learner.scored_after == {"old": 2, "new": 2}  # both scored before "new" was observed
+    assert set(table.loc[table["scenario"] == "s2", "subject_id"]) == {"future1", "future2"}
+    assert set(table.loc[table["scenario"] == "s1", "benchmark"]) == {"new"}
+    assert [json.loads(line)["event"] for line in setup.log.read_text().splitlines()] == ["started", "finished"]

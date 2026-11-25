@@ -606,6 +606,66 @@ variance. The labels are the ones `observe` sees, so no test labels are used.
    simplest, it keeps no extra state, and no tested policy beats it. The cost
    of keeping no labels stays at about −.003 to −.005 (`memory_lfhl_all`).
 
+### 7.6 CL1: the current model
+
+**CL1** is the model at the end of directions A, B and C (commit after the q
+bank, 2026-11-23):
+
+- new benchmarks (S1): frozen LfHL + A (drift, `drift_lfhl`) + B (run shift,
+  learned κ): `drift_run_lfhl`;
+- benchmarks seen before (S2): C on top of A + B:
+  `memory_lfhl@50000:spread:compress:replace` (8-bit question shifts,
+  `spread` eviction, ids counted, newest fit on revisit).
+
+The shared LfHL parameters (prior coefficients, τ, share) stay frozen after
+the warm-up. Later models are compared with CL1.
+
+**Final look 2: CL1 on the held-out test** (`runs/cl/final/20261123-195228_cl1`,
+`scripts/cl/final_cl.py --final`). Every learner starts on the 29 warm-up
+benchmarks and observes the 81 development steps. Then the sealed S2 pairs
+are scored, then the 31 sealed S1 benchmarks by date, in mixed runs of 5 (each
+run scored, then observed). `lfhl_dev` is LfHL fitted on all 129 development
+benchmarks (the model of final look 1). A first try (`20261123-191127_cl1`)
+stopped during S1 when the session ended; it wrote no scores (logged as
+`aborted`).
+
+ALC (M = 2):
+
+| Learner | S1 (448 pairs, 31 benchmarks) | S2 (135 pairs, 26 benchmarks) |
+|---|---|---|
+| Frozen LfHL (warm-up) | .2139 | .1860 |
+| `lfhl_dev` (static, all development) | .2173 | .1852 |
+| CL1 S1: A + B | .2148 | .1876 |
+| CL1 S2: C, 50k, 8-bit `spread`, `replace` | .2148 (= A + B) | **.1341** |
+| C, no budget | .2148 | .1310 |
+
+Paired differences (M = 2; 95% interval, bootstrap over benchmarks):
+
+| Comparison | S1 | S2 |
+|---|---|---|
+| A + B − Frozen | +.0008 [+.0000, +.0018], 16/31 | +.0016 [−.0004, +.0034], 8/26 |
+| A + B − `lfhl_dev` | −.0025 [−.0045, −.0004], 20/31 | +.0025 [+.0003, +.0045] |
+| C (50k) − Frozen | (= A + B) | **−.0519 [−.0780, −.0289], 22/26** |
+| C (50k) − `lfhl_dev` | | −.0511 [−.0758, −.0295], 23/26 |
+| C (no budget) − Frozen | | −.0550 [−.0828, −.0310] |
+
+1. **C holds on the held-out test.** −.052 against Frozen with 50k floats, on
+   22 of 26 benchmarks; the budget keeps 94% of the unlimited gain (dev: 97%).
+   ALC .134 is near the question oracle of the report (.133). C does not
+   depend on the pool size (.1346 at M = 1, .1341 at M = all): the memory
+   gives most of what pooling would.
+2. **A + B does not hold.** In S1 it is a little worse than Frozen (+.0008,
+   interval [.0000, +.0018]); its B0 is .2528 against .2471. A followed the
+   development drift (benchmarks became harder: δ ≈ −0.35 at the end), and
+   the held-out period went the other way (section 2.4: the held-out test is
+   easier). `lfhl_dev`, fitted on all development data, is worse for the same
+   reason (B0 .2676) and A + B beats it (−.0025). So adaptation to the latest
+   drift helps when the drift continues and costs when it turns. The dev
+   controls (section 10, `shuffled`) already showed that A has no gain without
+   a shift; here the shift reversed.
+3. **Use of the test.** This is the second look (first: LfHL baseline). No
+   setting is changed because of it. A third look is for CL2 only.
+
 ## 8. Code layout
 
 ```
@@ -645,6 +705,89 @@ Reuse the existing harness. Do not copy it:
 - Each row of the experiment log points to a run folder.
 - Make one commit for each step. The author reviews each commit.
 
+## 11. CL2: an open language model that reads questions
+
+**Why.** CL1 has no gain on new benchmarks (S1): C's memory is keyed by
+question identity, and A's level tracking did not transfer to the held-out
+test. Question difficulty is a property of the question (report: split-half
+correlation .67; difficulty varies about 4 times more than ability), and the
+text is available (4.7M questions, median 465 characters). The report found
+that zero-shot ratings of open and hosted models give about 2% of the room,
+and hashed text tokens (in LfHL's prior) do not transfer. It did not test a
+model *trained on labels*. C produces such labels: about 188k remembered
+question shifts.
+
+**Design.** An existing open model, run by us, reads the questions; it stays
+frozen. A small head learns, along the stream, to predict C's shifts from the
+model's representation. C stays the fast memory (exact shifts); the head is
+the slow memory (what generalises); consolidation moves knowledge from the
+first to the second. Only phase 3 changes the language model's weights.
+
+| Phase | What | Gate / output |
+|---|---|---|
+| 0. Feasibility | Embeddings of C's questions; predict the shifts (a) inside a benchmark, (b) in a new benchmark family | (b) ≥ 10% of the room to work on S1; (a) ≥ 30% to work on consolidation |
+| 1. Reader | Learner with an online Bayesian linear head (exact, no forgetting); its prediction is the question prior; C overrides it | S1, S2, waves against CL1 (development data) |
+| 2. Consolidation | Evict shifts the head predicts well (value (m_q − r_q)², not m_q²) | Budget curve against CL1 |
+| 3. LLM fine-tuning | LoRA on a small open model (Colab), trained continually on C's memory: naive, replay, EWC | Forgetting curves; S1 gain if any |
+| Final look 3 | CL2 against CL1, once | |
+
+**Rules.** Development data only until final look 3. Every model must be
+released before the S2 cutoff (2025-02-27): `embed.MODELS` lists the models
+and their dates. The dependencies are the optional group `cl-llm`
+(`pip install -e .[cl-llm]`).
+
+### 11.1 Phase 0: do embeddings predict C's shifts? (`cl/text/`, `scripts/cl/text_probe.py`)
+
+- **Targets** (`text_probe.py targets`): LfHL fitted on the stream's warm-up;
+  for each development benchmark, C's memory fit (at most 1,000 questions,
+  the most answered, and 30 systems) gives m_q and s_q. The shifts are
+  relative to LfHL's start, which already uses the hashed text tokens, so a
+  gain here is beyond the text features of the competition model.
+- **Embeddings** (`text_probe.py embed --model ...`): features + question text,
+  first 256 tokens, cached by SHA-1 in `payload/cl/text/embeddings/`. Sentence
+  encoders (e5, bge) and decoder LLMs (Qwen2.5, mean of the last hidden
+  states).
+- **Probe** (`text_probe.py evaluate`): targets are the shifts minus their
+  benchmark's mean (the level is given; only the order is predicted, as in
+  the report's pilot).
+  - `within_ridge` / `within_knn`: 5-fold over the questions of a benchmark
+    (benchmarks with at least 40 questions).
+  - `cross_ridge`: leave one benchmark family out.
+  - `within_shuffled`: control, embeddings permuted inside each benchmark.
+- **Scores**, per benchmark, then the mean: Spearman with the remembered
+  shifts, and the share of the room, (B_level − B_pred) / (B_level − B_oracle),
+  for the Brier score of the fit's labels with p = σ(start + level + mean
+  shift + y). The oracle uses the remembered shifts (in-sample), so the room
+  is an upper bound.
+- `within_strict`: as `within_ridge`, but questions with the same text or
+  cosine > .995 (near-identical variants of one template) share a fold.
+
+**Result 1: `intfloat/multilingual-e5-small`** (`runs/cl/text/20261123-221611_probe`;
+85,970 questions, 110 benchmarks; 1,456 s to embed on the M2).
+
+| Scenario | Spearman | Benchmarks with ρ > 0 | Share of room |
+|---|---|---|---|
+| `within_ridge` (random folds) | .315 | 87% | 18.1% |
+| `within_knn` | .293 | 89% | 13.6% |
+| `within_strict` (near-twins share a fold) | .252 | 84% | 9.3% |
+| `within_shuffled` (control) | −.050 | 15% | −1.5% |
+| `cross_ridge` (new family) | −.014 | 42% | −2.3% |
+
+Folds that keep looser groups together (cosine > .98) give .187 and 3.1%.
+The median cosine between two questions of one benchmark is .923, and 52% of
+questions have a neighbour above .98: many benchmarks are templates.
+
+1. **Trained on labels, embeddings order the questions of a known benchmark**:
+   Spearman .25–.32 against .12–.18 for the zero-shot ratings of the report,
+   and 9–18% of the room against 2%. Much of it comes from near-identical
+   variants of the same template.
+2. **No transfer to a new benchmark family** with one global linear map
+   (−2%). The direction of "hard" in embedding space is not shared across
+   benchmarks.
+3. **Gates:** (a) 9–18% < 30%; (b) −2% < 10%. e5-small does not pass either
+   gate. Before stopping: a decoder LLM (Qwen2.5, Colab) and a few-label
+   probe (a new benchmark's first labels set its own direction).
+
 ## 10. Experiment log
 
 | Date | Branch / commit | Command | Run folder | Result | Verdict |
@@ -663,3 +806,5 @@ Reuse the existing harness. Do not copy it:
 | 2026-11-22 | `cl/main`, C extension 2 (uncommitted) | `run_waves.py --build`; `run_waves.py --run-size 5 --learners frozen_lfhl drift_run_lfhl memory_lfhl:keep memory_lfhl:replace memory_lfhl:consolidate memory_lfhl:decay memory_lfhl_all memory_lfhl@25000:informative:compress:decay` | `runs/cl/waves/20261122-205915_waves_revisit` | Three waves of systems (cuts 2024-03-08, 2024-07-31). Wave 2 − Frozen (M = 2): `keep` −.0371, `consolidate` −.0533, `decay` −.0542, `replace` −.0559, all labels −.0587, 25k `decay` −.0417. `replace` − `keep` −.0188 [−.0291, −.0091]; `decay` − `consolidate` −.0008 [−.0018, −.0001]; `decay` − `replace` +.0017 [−.0014, +.0050]; all − `decay` −.0045 [−.0072, −.0017]. Learned q: questions 0, level 0.49. A + B: +.0003. Run time 64 min | Memories go stale (never updating costs −.019). The level drifts; the moment test finds no question drift, but `replace` is not worse than `decay`, so the test probably trusts s_q too much. Next: learn q by predictive score (section 7.5) |
 | 2026-11-22 | `cl/main`, C extension 2 (uncommitted) | `run_s2.py --run-size 5 --learners frozen_lfhl memory_lfhl memory_lfhl:compress memory_lfhl@{12500,25000,50000}:{fifo,informative,spread,informative:compress,spread:compress}`; `memory_curve.py` | `runs/cl/s2/20261122-220842_s2_eviction_sweep_ids` | Rerun of the eviction sweep with question ids in the budget and own starts. Full memory 434k floats (105k compressed). Share of the gain kept at 12.5k / 25k / 50k: FIFO 10 / 10 / 21%; `informative` 45 / 56 / 71%; `spread` 50 / 65 / 77%; 8-bit `informative` 62 / 81 / 96%; 8-bit `spread` 72 / 84 / 97%. `spread` − `informative` is negative at every budget, but no interval excludes 0. Own starts − reference start (unlimited): −.0004 [−.0016, +.0008] | With honest accounting, compression saves 4 times, not 8. Recommended C: `spread` + 8-bit, 97% of the gain at 12% of the memory |
 | 2026-11-23 | `cl/main`, C extension 2 q bank (uncommitted) | `run_waves.py --run-size 5 --learners frozen_lfhl memory_lfhl:replace memory_lfhl:decay memory_lfhl:bank memory_lfhl_all memory_lfhl@50000:spread:compress:replace memory_lfhl@50000:spread:compress:bank` | `runs/cl/waves/20261123-181415_waves_bank` | Wave 2 − Frozen (M = 2): `bank` −.0535, `decay` −.0542, `replace` −.0559, all labels −.0587; 50k 8-bit `spread`: `bank` −.0515, `replace` −.0542. `bank` − `decay` +.0007 [+.0001, +.0014]; `bank` − `replace` +.0024 [−.0008, +.0059]; all − `bank` −.0052 [−.0078, −.0027]. Bank choice: q = 0 for questions at every revisit; q_level 1.0 then 0.05. Run time 23 min | Negative result: the labels also say the old memory is not over-confident, so a variance q cannot help. The newer fit is more relevant, not more certain. `replace` stays the default |
+| 2026-11-23 | `cl/main`, CL1 (uncommitted final code) | `final_cl.py --final --name cl1` | `runs/cl/final/20261123-195228_cl1` | Final look 2. M = 2: S1 Frozen .2139, `lfhl_dev` .2173, A + B .2148 (A + B − Frozen +.0008 [+.0000, +.0018]; − `lfhl_dev` −.0025 [−.0045, −.0004]). S2 Frozen .1860, `lfhl_dev` .1852, C 50k .1341 (− Frozen −.0519 [−.0780, −.0289], 22/26), C unlimited .1310 | C transfers to the held-out test (94% of its gain within budget). A + B does not: the held-out period reversed the development drift. CL1 is final |
+| 2026-11-23 | `cl/main`, CL2 phase 0 (uncommitted) | `text_probe.py targets`; `embed --model intfloat/multilingual-e5-small`; `evaluate` | `runs/cl/text/20261123-221611_probe` | 86k questions, 110 dev benchmarks; targets = C's shifts after LfHL's start. Within a benchmark: ridge ρ .315, 18.1% of the room (random folds); near-twins in one fold .252, 9.3%; kNN 13.6%; shuffled control −1.5%. New family: ρ −.014, −2.3% | Learning from labels beats the report's zero-shot ratings (2%) inside a benchmark, but much of it is template twins, and nothing transfers across families. e5-small fails both gates; next: Qwen2.5 (Colab), few-label probe |

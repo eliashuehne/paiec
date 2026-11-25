@@ -12,6 +12,9 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "huggingface_hub>=0.30", "scikit-learn>=1.4", "lightgbm>=4"]
+# CL2 (docs/cl.md, section 11): open language models run locally or on Colab.
+# torch < 2.7 locally: newer MPS builds fail on macOS 14 (unrecognized MPSNDArray selector).
+cl-llm = ["torch>=2.3,<2.7", "transformers>=4.44", "sentence-transformers>=3.0"]
 
 [build-system]
 requires = ["setuptools>=69"]
