@@ -30,7 +30,7 @@ from paiec.cl.learners import MemoryLfHL  # noqa: E402
 from paiec.cl.learners.static import fit_lfhl  # noqa: E402
 from paiec.cl.streams import view_stream  # noqa: E402
 from paiec.cl.text.embed import MODELS, embed_questions, merge_embeddings, sha1, text_of  # noqa: E402
-from paiec.cl.text.probe import probe  # noqa: E402
+from paiec.cl.text.probe import few_label_probe, probe  # noqa: E402
 from paiec.cl.text.targets import DEFAULT_DIR, build_targets, centered, load_targets  # noqa: E402
 from paiec.folds import load_benchmark_groups  # noqa: E402
 
@@ -44,6 +44,7 @@ def families() -> dict:
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("step", choices=["targets", "embed", "evaluate", "export", "import"])
+    parser.add_argument("--few", action="store_true", help="evaluate: the few-label probe instead")
     parser.add_argument("--file", type=Path, help="import: embeddings parquet (sha1, embedding) from Colab")
     parser.add_argument("--model", choices=sorted(MODELS))
     parser.add_argument("--models", nargs="+", choices=sorted(MODELS))
@@ -97,18 +98,22 @@ def main():
         parser.error("--models is required")
     y = centered(questions).clip(-6, 6)  # a few shifts are ±30 (all systems right or wrong)
     groups = families()
-    run_dir = ROOT / "runs" / "cl" / "text" / f"{time.strftime('%Y%m%d-%H%M%S')}_probe"
+    run_dir = ROOT / "runs" / "cl" / "text" / f"{time.strftime('%Y%m%d-%H%M%S')}_{'few' if args.few else 'probe'}"
     run_dir.mkdir(parents=True)
     results = []
     for model in args.models:
         x = embed_questions(questions, model, out_dir=args.dir, max_tokens=args.max_tokens, log=lambda *_: None)
-        results.append(probe(questions, rows, x, groups, y).assign(model=model))
+        if args.few:
+            results.append(few_label_probe(questions, rows, x, y).assign(model=model, scenario="few"))
+        else:
+            results.append(probe(questions, rows, x, groups, y).assign(model=model))
         print(f"{model} done", flush=True)
     table = pd.concat(results, ignore_index=True)
     table.to_csv(run_dir / "results.csv", index=False)
     (run_dir / "config.json").write_text(json.dumps({"git": git_state(), "models": args.models,
                                                      "max_tokens": args.max_tokens}, indent=2))
-    columns = ["model", "scenario", "benchmarks", "questions", "spearman", "positive", "room"]
+    columns = ["model", "scenario", *(["mode", "n"] if args.few else []), "benchmarks", "questions", "spearman",
+               "positive", "room"]
     print(table[columns].round(3).to_string(index=False))
     print(f"\nwrote {run_dir}")
 

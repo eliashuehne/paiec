@@ -124,3 +124,15 @@ def test_strict_folds_keep_near_twins_together():
     x /= np.linalg.norm(x, axis=1, keepdims=True)
     groups = twin_groups(x, ["a", "b", "c", "c"])
     assert groups[0] == groups[1] and groups[2] == groups[3] and groups[0] != groups[2]
+
+
+def test_few_label_probe_learns_more_with_more_questions():
+    from paiec.cl.text.probe import few_label_probe, working_targets
+
+    questions, rows, x = synthetic(signal=0.9, questions=150)
+    y = centered(questions)
+    noisy = working_targets(questions, rows, 2, np.random.default_rng(0))
+    assert np.corrcoef(noisy[~np.isnan(noisy)], y[~np.isnan(noisy)])[0, 1] > 0.3  # noisy but informative
+    table = few_label_probe(questions, rows, x, y, sizes=(5, 50), draws=2).set_index(["mode", "n"])
+    assert table.loc[("shift", 50), "spearman"] > table.loc[("shift", 5), "spearman"]
+    assert table.loc[("shift", 50), "spearman"] > table.loc[("labels", 50), "spearman"] > 0.2

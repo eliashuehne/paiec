@@ -180,4 +180,78 @@ def probe(questions: pd.DataFrame, rows: pd.DataFrame, x: np.ndarray, families: 
     return pd.DataFrame(rows_out)
 
 
-__all__ = ["NEAR", "twin_groups", "ALPHAS", "cross_predictions", "knn", "probe", "ridge_loo", "scores", "within_predictions"]
+def working_targets(questions: pd.DataFrame, rows: pd.DataFrame, labels_per_question: int,
+                    rng: np.random.Generator) -> np.ndarray:
+    """A noisy shift per question from a few labels: mean of the Newton working responses.
+
+    For a label y with base probability p = sigmoid(start + level + mean shift), the working response
+    (y - p) / (p (1 - p)) is a one-label estimate of the question's shift (clipped to [-6, 6]).
+    """
+    key = pd.MultiIndex.from_frame(questions[["benchmark", "item_id"]])
+    position = pd.Series(np.arange(len(questions)), index=key)
+    joined = rows.join(position.rename("position"), on=["benchmark", "item_id"], how="inner")
+    joined = joined.assign(_order=rng.random(len(joined))).sort_values(["position", "_order"])
+    sampled = joined[joined.groupby("position").cumcount() < labels_per_question]
+    where = sampled["position"].to_numpy()
+    centre = questions["shift"].to_numpy() - centred_shift(questions)  # each benchmark's mean shift
+    p = sigmoid(sampled["start"].to_numpy() + questions["level"].to_numpy()[where] + centre[where])
+    response = np.clip((sampled["label"].to_numpy() - p) / np.maximum(p * (1 - p), 1e-3), -6, 6)
+    means = pd.Series(response).groupby(where).mean()
+    target = np.full(len(questions), np.nan)
+    target[means.index.to_numpy()] = means.to_numpy()
+    return target
+
+
+def centred_shift(questions: pd.DataFrame) -> np.ndarray:
+    from .targets import centered
+
+    return centered(questions)
+
+
+def few_label_probe(questions: pd.DataFrame, rows: pd.DataFrame, x: np.ndarray, y: np.ndarray,
+                    sizes=(5, 10, 20, 50, 100), draws: int = 5, labels_per_question: int = 2,
+                    strict: bool = True, seed: int = 0) -> pd.DataFrame:
+    """A new benchmark's own head from its first ``n`` questions (no transfer from other benchmarks).
+
+    ``shift`` mode trains on the remembered shifts of the n questions (optimistic); ``labels`` mode on
+    ``labels_per_question`` labels each (what a run sees). Test questions exclude the training
+    questions and, with ``strict``, their near-twins. Scores are averaged over ``draws``.
+    """
+    rng = np.random.default_rng(seed)
+    benchmarks = questions["benchmark"].to_numpy()
+    texts = questions["text"].tolist()
+    groups = np.full(len(y), -1)
+    for benchmark in np.unique(benchmarks):
+        index = np.flatnonzero(benchmarks == benchmark)
+        groups[index] = twin_groups(x[index], [texts[i] for i in index]) + index.min()
+    results = []
+    for draw in range(draws):
+        noisy = working_targets(questions, rows, labels_per_question, rng)
+        for n in sizes:
+            for mode, target in (("shift", y), ("labels", noisy)):
+                prediction = np.full(len(y), np.nan)
+                for benchmark in np.unique(benchmarks):
+                    index = np.flatnonzero(benchmarks == benchmark)
+                    if len(index) < n + 20:
+                        continue
+                    train = rng.choice(index, size=n, replace=False)
+                    train = train[~np.isnan(target[train])]
+                    if len(train) < 3:
+                        continue
+                    blocked = set(groups[train]) if strict else set()
+                    test = np.array([i for i in index if i not in set(train) and groups[i] not in blocked]
+                                    if strict else np.setdiff1d(index, train))
+                    if len(test) < 10:
+                        continue
+                    model = ridge_loo(x[train], target[train] - target[train].mean())
+                    prediction[test] = model(x[test])
+                result = scores(questions, y, prediction, rows)
+                result.pop("table")
+                results.append({"draw": draw, "n": n, "mode": mode, **result})
+    table = pd.DataFrame(results)
+    return table.groupby(["mode", "n"], as_index=False)[["benchmarks", "questions", "spearman", "positive",
+                                                          "room"]].mean()
+
+
+__all__ = ["ALPHAS", "NEAR", "cross_predictions", "few_label_probe", "knn", "probe", "ridge_loo", "scores",
+           "twin_groups", "within_predictions", "working_targets"]

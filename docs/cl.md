@@ -788,6 +788,29 @@ questions have a neighbour above .98: many benchmarks are templates.
    gate. Before stopping: a decoder LLM (Qwen2.5, Colab) and a few-label
    probe (a new benchmark's first labels set its own direction).
 
+**Result 2: few-label probe** (`text_probe.py evaluate --few`,
+`runs/cl/text/20261125-120211_few`; e5-small). A new benchmark gets its own
+ridge head from its first n questions, with no transfer from other
+benchmarks. `shift`: the n questions' remembered shifts (optimistic);
+`labels`: 2 labels per question, as a run sees them (mean Newton working
+response). Test questions exclude the n questions and their near-twins
+(strict). Mean of 5 draws. The room is about .080 Brier (B_level .192,
+B_oracle .111).
+
+| n questions | ρ (`labels`) | Room (`labels`) | ρ (`shift`) | Room (`shift`) |
+|---|---|---|---|---|
+| 5 | .067 | 0.1% | .087 | 0.3% |
+| 10 | .089 | 1.5% | .126 | 2.3% |
+| 20 | .131 | 5.8% | .150 | 4.8% |
+| 50 | .163 | 6.2% | .198 | 9.7% |
+| 100 | .206 | 10.5% | .236 | 10.9% |
+
+A benchmark's own labels do teach a head which questions are hard, but
+slowly: 10% of the room needs about 100 labelled questions. An S1 run reveals
+at most 31 labels per system, so the realistic gain is 1.5–6% of the room
+(about .001–.005 Brier on the later budgets), and only after the first
+labels. Gate (b) (≥ 10% in S1) is not met with e5-small.
+
 ## 10. Experiment log
 
 | Date | Branch / commit | Command | Run folder | Result | Verdict |
@@ -808,3 +831,4 @@ questions have a neighbour above .98: many benchmarks are templates.
 | 2026-11-23 | `cl/main`, C extension 2 q bank (uncommitted) | `run_waves.py --run-size 5 --learners frozen_lfhl memory_lfhl:replace memory_lfhl:decay memory_lfhl:bank memory_lfhl_all memory_lfhl@50000:spread:compress:replace memory_lfhl@50000:spread:compress:bank` | `runs/cl/waves/20261123-181415_waves_bank` | Wave 2 − Frozen (M = 2): `bank` −.0535, `decay` −.0542, `replace` −.0559, all labels −.0587; 50k 8-bit `spread`: `bank` −.0515, `replace` −.0542. `bank` − `decay` +.0007 [+.0001, +.0014]; `bank` − `replace` +.0024 [−.0008, +.0059]; all − `bank` −.0052 [−.0078, −.0027]. Bank choice: q = 0 for questions at every revisit; q_level 1.0 then 0.05. Run time 23 min | Negative result: the labels also say the old memory is not over-confident, so a variance q cannot help. The newer fit is more relevant, not more certain. `replace` stays the default |
 | 2026-11-23 | `cl/main`, CL1 (uncommitted final code) | `final_cl.py --final --name cl1` | `runs/cl/final/20261123-195228_cl1` | Final look 2. M = 2: S1 Frozen .2139, `lfhl_dev` .2173, A + B .2148 (A + B − Frozen +.0008 [+.0000, +.0018]; − `lfhl_dev` −.0025 [−.0045, −.0004]). S2 Frozen .1860, `lfhl_dev` .1852, C 50k .1341 (− Frozen −.0519 [−.0780, −.0289], 22/26), C unlimited .1310 | C transfers to the held-out test (94% of its gain within budget). A + B does not: the held-out period reversed the development drift. CL1 is final |
 | 2026-11-23 | `cl/main`, CL2 phase 0 (uncommitted) | `text_probe.py targets`; `embed --model intfloat/multilingual-e5-small`; `evaluate` | `runs/cl/text/20261123-221611_probe` | 86k questions, 110 dev benchmarks; targets = C's shifts after LfHL's start. Within a benchmark: ridge ρ .315, 18.1% of the room (random folds); near-twins in one fold .252, 9.3%; kNN 13.6%; shuffled control −1.5%. New family: ρ −.014, −2.3% | Learning from labels beats the report's zero-shot ratings (2%) inside a benchmark, but much of it is template twins, and nothing transfers across families. e5-small fails both gates; next: Qwen2.5 (Colab), few-label probe |
+| 2026-11-25 | `cl/main`, CL2 phase 0 (uncommitted) | `text_probe.py evaluate --few --models intfloat/multilingual-e5-small` | `runs/cl/text/20261125-120211_few` | Per-benchmark head from n questions, strict test set, 5 draws. 2 labels per question: ρ .067 / .089 / .131 / .163 / .206 and room 0.1 / 1.5 / 5.8 / 6.2 / 10.5% at n = 5 / 10 / 20 / 50 / 100; true shifts: room 0.3 / 2.3 / 4.8 / 9.7 / 10.9% | A few labels teach the head slowly; at S1 budgets (≤ 31 labels) 1.5–6% of the room. e5-small fails the S1 gate. Decisive test left: a decoder LLM (Qwen2.5 on Colab) |
