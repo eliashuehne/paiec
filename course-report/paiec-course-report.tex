@@ -1,0 +1,204 @@
+\documentclass[11pt,letterpaper]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern, microtype, amsmath, booktabs, tabularx, xcolor, etoolbox}
+\patchcmd{\abstract}{\small}{\normalsize}{}{\PackageError{paiec}{Could not set the abstract to body text size}{}}
+\usepackage[colorlinks,linkcolor=black,citecolor=black,urlcolor=blue!55!black]{hyperref}
+\usepackage{setspace}
+\setstretch{1.04}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.35em}
+\renewcommand{\arraystretch}{1.15}
+\title{\vspace{-2.0em}Learning from a Handful of Labels\\
+\large Continual adaptation for predictive AI evaluation}
+\author{Arno Demarteau \and Elias Hühne \and Quentin Geoffroy}
+\date{UC Berkeley INFO 290T \enspace $\cdot$ \enspace Fall 2026}
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We study how to predict whether an AI system will answer a benchmark question correctly given only a few of its answers. For the Predictive AI Evaluation Competition (PAIEC), we develop Learning from a Handful of Labels (LfHL), a hierarchical logistic predictor that pools evidence across systems on the same benchmark. In cross-validation on 1,720 system--benchmark pairs, a Bayesian update using a system's own answers reduces Brier area under the learning curve (ALC) from 0.2500 for a constant 50\% prediction to 0.2109. LfHL reaches 0.2067 with two systems and 0.1968 with up to 20. After submitting the competition version, we extend LfHL to retain information across evaluations. On a chronological holdout, compressed question-difficulty estimates reduce ALC from 0.1860 to 0.1341 for new systems on familiar benchmarks and retain 94\% of the gain from unlimited memory. On unseen benchmarks, drift and run adaptation reduce ALC by 0.0025 against a static fit on all development data and increase it by 0.0008 against a model fitted once at the start of the stream. Prior observations help when the same questions recur. Updating a shared starting probability is less reliable when recent trends fail to persist.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Running a language model on every question in a large benchmark can require substantial compute and time \cite{li2025}. In the first phase of this course project, we took on the Predictive AI Evaluation Competition (PAIEC), which asks us to predict $P(\mathrm{correct})$ for each remaining question after checking up to 31 answers per system \cite{paiec}. Each checked answer reveals a binary label indicating whether the answer was correct. Our proposal asked which labels to acquire and how strongly the first few should change the prediction \cite{proposal}. We built a local evaluation harness and developed Learning from a Handful of Labels (LfHL) to compare evidence from the target system, other systems on the same benchmark, and features learned from earlier benchmarks.
+
+\paragraph{Phase 1: Adaptation during an evaluation.}
+We tested how a predictor should update as labels arrive during one evaluation. A calibrated Bayesian update improved predictions from a system's own labels, and pooling labels from other systems on the same benchmark improved them further. We submitted a version of LfHL for PAIEC's earlier deadline. Our workshop paper gives the full ablations and platform analysis \cite{lfhl}.
+
+\paragraph{Phase 2: Learning across evaluations.}
+The pooling result suggests that earlier systems' answers could remain useful after an evaluation ends, especially when the same questions return. After submitting the PAIEC version, we tested whether retaining estimates of question difficulty helps predict the answers of newer systems on those benchmarks. We also tested whether tracking average correctness over time helps on entirely new benchmarks, where the evaluator has no item history. Each benchmark is a task, so these settings distinguish retention on returning tasks from forward transfer to unseen tasks \cite{gem}. The evaluator learns from the stream of results while the systems it evaluates remain fixed.
+
+\section{Model and continual updates}
+\label{sec:model}
+
+\subsection{PAIEC predictor}
+\label{sec:competition-model}
+
+For system $s$ and question $q$ on benchmark $b$, the original predictor models the log odds of correctness as
+\begin{equation}
+  \operatorname{logit} P(y_{sq}=1)
+  = a_{sq} + \beta_b + u_s + \sum_{g\in G(q)}\gamma_g + v_q ,
+  \label{eq:lfhl}
+\end{equation}
+Here $y_{sq}$ indicates a correct answer, $a_{sq}$ is the fitted starting logit, $\beta_b$ is the benchmark level, and $u_s$ is a system shift. The terms $\gamma_g$ and $v_q$ are shifts for tag $g$ in the question's tag set $G(q)$ and for question $q$, respectively. A run evaluates a batch of systems and reveals labels in stages. Those labels update the posterior over the shifts. Systems on the same benchmark share the benchmark, tag, and question shifts. With one system and no tag or question shifts, the model updates a single offset for the system--benchmark pair. We measure the additional value of pooling by comparing LfHL with one system against versions that share labels across systems.
+
+We fit the starting logit using regularised logistic regression on hashed question text, tags, and system features. We calibrate the feature contribution using validation benchmarks during training \cite{lfhl}. The local experiments compare the update against the organisers' empirical mean, alternative priors, and uncertainty-based acquisition. The submitted variant replaces the text prior with a fixed starting probability of 0.35 and uses random acquisition. The local pooling results use the fitted starting logits.
+
+\subsection{Continual-learning extension}
+\label{sec:continual-model}
+
+The continual learners retain LfHL's within-run label update. The frozen reference fits its prior once on the initial set of benchmarks, which we call the warm-up. Our extension changes what the learner carries into the next run: a shift in overall correctness on unseen benchmarks, or remembered difficulty estimates where a benchmark has appeared before.
+
+\paragraph{Drift across benchmarks.}
+We model the deviation from the fitted starting level as a scalar random walk. After observing a benchmark, we compute the logit of its observed accuracy minus its mean starting logit. A bank of Kalman filters tracks this deviation at different process variances, with weights updated by discounted predictive likelihood. The mixture mean shifts the starting logit on the next benchmark and its variance contributes to predictive uncertainty. This update can affect predictions at budget zero and retains only the filter state.
+
+\paragraph{Adaptation within a run.}
+A run can contain labels from several benchmarks. We use the posterior benchmark levels inferred from the other benchmarks in the run to estimate a shared shift. We leave the target benchmark out of this estimate because its own labels already inform its posterior in Equation~\ref{eq:lfhl}. The variance of the shared shift is estimated from recent deviations along the stream. This update begins at budget one, when the first labels become available.
+
+\paragraph{Memory on returning benchmarks.}
+After observing a benchmark, we estimate a benchmark level and question shifts from the available systems. When a stored benchmark returns, the learner adds the remembered means to the starting logits and uses their variances in the predictive update. For example, a question that earlier systems often missed can start at a lower predicted probability for a new system. If that question's shift was evicted, it still receives the benchmark-level adjustment. In this branch, only labels revealed on the current benchmark enter the posterior update. If no benchmark memory is available, the learner uses the drift and run shifts (Figure~\ref{fig:paths}).
+
+\paragraph{Memory budget.}
+The budgeted learner distributes capacity across benchmarks. Within each benchmark, it keeps the shifts with largest absolute magnitude and quantises them to eight bits, sharing one question variance across the benchmark. The budget of 50,000 float-equivalents counts the stored summaries and the indices needed to identify retained questions. The learner uses whichever representation is smaller, a bitmap or a list of indices. On a revisit with new observations, the selected policy replaces the previous fit.
+
+\begin{figure}[!ht]
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\linewidth}{@{}>{\raggedright\arraybackslash}p{0.21\linewidth}c>{\raggedright\arraybackslash}Xc>{\raggedright\arraybackslash}X@{}}
+\toprule
+ & & \textbf{Adjust the starting logit} & & \textbf{Update with revealed labels}\\
+\midrule
+\textbf{Unseen benchmark} & $\rightarrow$ & Apply the stream drift estimate and infer a run shift from other benchmarks. & $\rightarrow$ & Use the labels of the current benchmark in the LfHL posterior.\\
+\addlinespace
+\textbf{Returning benchmark with memory} & $\rightarrow$ & Retrieve the benchmark level and any stored shift for the question. & $\rightarrow$ & Use the current benchmark's labels with the remembered prior.\\
+\bottomrule
+\end{tabularx}
+\caption{Prediction paths for the continual learner. The run shift uses revealed labels and is unavailable at budget zero. A returning benchmark whose memory was fully evicted uses the unseen-benchmark path.}
+\label{fig:paths}
+\end{figure}
+
+\section{Data and evaluation protocol}
+\label{sec:protocol}
+
+Both phases use binary item-level responses from Measurement DB at revision \texttt{54074453} \cite{data}. A \emph{pair} is one system evaluated on one benchmark, where a system is a fixed configuration of model, harness, and settings.
+
+\paragraph{Phase 1: Benchmark-held-out cross-validation.}
+We simulate PAIEC using five-fold cross-validation. Each model is fitted on four folds and scored on entirely separate benchmarks. The scored sample comprises 1,720 pairs on 142 benchmarks, with at most 20 pairs per benchmark and 200 evaluation questions per pair. We separate each pair's questions into an acquisition set for revealing labels and an evaluation set for scoring predictions. A pool of $M$ systems on the same benchmark shares its revealed labels \cite{lfhl}.
+
+\paragraph{Phase 2: Chronological holdout.}
+The extension uses release dates to reserve later observations for testing. In the unseen-benchmark setting (S1), we hold out the newest benchmarks, keeping each benchmark family together and dating it by its earliest member. In the familiar-benchmark setting (S2), we hold out answers from newer systems on development benchmarks. The final comparison scores 448 pairs on 31 benchmarks in S1 and 135 pairs on 26 benchmarks in S2 \cite{protocol}.
+
+\paragraph{Predict, then observe.}
+The continual learners fit on 29 warm-up benchmarks and then observe 81 development steps. In S2, they use memories from earlier systems and see the reserved systems' answers only as labels are revealed for scoring. In S1, each run contains up to five benchmarks. The learner predicts and is scored before it can observe that run's remaining labels and update for future runs, following prequential evaluation \cite{gama}. We compare with LfHL fitted once on the warm-up and with LfHL fitted once on all development data. Comparing the compact and unlimited memories measures the effect of the storage budget.
+
+\paragraph{Metric and comparisons.}
+Random acquisition is the common reference. The competition study also tests uncertainty-based acquisition and varies pool size. The primary continual-learning comparison uses two systems per pool ($M=2$). At each nested budget $n\in\{0,1,3,7,15,31\}$ per system, $\mathrm{BS}_n$ is the mean of $(p-y)^2$ on evaluation questions, where $y$ is the binary outcome. The per-pair Brier ALC is
+\begin{equation}
+  \mathrm{ALC} = 0.1\,\mathrm{BS}_0
+    + 0.2\,(\mathrm{BS}_1+\mathrm{BS}_3+\mathrm{BS}_7+\mathrm{BS}_{15})
+    + 0.1\,\mathrm{BS}_{31},
+\end{equation}
+which is the normalised trapezoidal area on $\log_2(n+1)$. We weight pairs equally and report 95\% intervals for paired ALC differences from a bootstrap over benchmarks. Negative differences indicate lower prediction error.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Phase 1: Competition study}
+\label{sec:competition-results}
+
+\paragraph{A calibrated update makes the first labels useful.}
+At budget one, the organisers' empirical mean gives a Brier score of 0.357 because a single answer moves the prediction to zero or one. The Bayesian offset reduces this to 0.230 \cite{lfhl,slides}. Across budgets, the Bayesian offset scores 0.2109 ALC compared with 0.2436 for the empirical mean and 0.2500 for a constant prediction of 0.5. Three families of prior distributions reach 0.2108--0.2109. Adding the text prior to the own-label model with tag shifts improves ALC by 0.0005, with a bootstrap interval that includes zero. Prioritising questions with predictions closest to 0.5 performs slightly worse than random acquisition at both tested thresholds \cite{lfhl}.
+
+\paragraph{Pooling improves prediction on the target benchmark.}
+LfHL achieves 0.2096 ALC with one system, 0.2067 with two, 0.2026 with five, and 0.1968 with up to 20. At $M=2$, the paired difference from $M=1$ is $-0.0029$ ($[-0.0038,-0.0020]$), with improvements in all five folds. In the pooling ablation, the benchmark level accounts for most of the gain at low label budgets. Question shifts become more useful at larger budgets and wider pools, where systems are more likely to reveal answers to the same questions \cite{lfhl}. This result motivates retaining question shifts between evaluations.
+
+\subsection{Phase 2: Continual-learning study}
+\label{sec:continual-results}
+
+The chronological test asks whether information from past runs still helps after the benchmark or the system changes. Table~\ref{tab:test} compares the update rules against the two fixed fits on the same test pairs.
+
+\begin{table}[!ht]
+\centering
+\caption{Chronological holdout at $M=2$. S1 holds out benchmarks (448 pairs, 31 benchmarks), and S2 holds out systems on familiar benchmarks (135 pairs, 26 benchmarks). Lower Brier ALC is better. Paired differences use unrounded scores. In S1, each benchmark is scored on its first visit, so both memory variants reduce to drift and run adaptation.}
+\label{tab:test}
+\begin{tabularx}{\linewidth}{@{}Xcc@{}}
+\toprule
+Method & S1 (unseen) & S2 (familiar) \\
+\midrule
+Frozen LfHL (warm-up)                 & \textbf{0.2139} & 0.1860 \\
+Static LfHL (all development)          & 0.2173 & 0.1852 \\
+Drift and run adaptation              & 0.2148 & 0.1876 \\
+Continual LfHL, compact memory        & 0.2148 & 0.1341 \\
+Continual LfHL, unlimited memory      & 0.2148 & \textbf{0.1310} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Memory transfers across systems on familiar benchmarks.}
+The 50,000 float-equivalent memory improves ALC by 0.0519 against frozen LfHL ($[-0.0780,-0.0289]$, 22 of 26 benchmarks) and by 0.0511 against the static fit on all development data ($[-0.0758,-0.0295]$). Using the compact-memory prediction path gives 0.1341, compared with 0.1876 for drift and run adaptation (Table~\ref{tab:test}). Unlimited memory reaches 0.1310, so the compact variant retains 94\% of the unlimited gain against frozen LfHL.
+
+\paragraph{Drift adaptation loses its development gain on unseen benchmarks.}
+On the chronological development stream, drift and run adaptation reduces ALC by 0.0012 against frozen LfHL at $M=2$ ($[-0.0018,-0.0006]$) \cite{protocol}. On the holdout, it reduces ALC by 0.0025 against the all-development static fit ($[-0.0045,-0.0004]$) and increases it by 0.0008 against frozen LfHL ($[0.0000,0.0018]$ after rounding). At budget zero the adaptive learner scores 0.2528, compared with 0.2471 for the frozen learner. The estimated shift reached about $-0.35$ logit at the end of development, while mean observed correctness was higher in the held-out split (0.546 versus 0.509 in development). The budget-zero regression is consistent with carrying a lower starting level into that later period.
+
+\paragraph{Eviction determines how much of the memory gain survives.}
+On the development stream, at 50,000 float-equivalents, evicting whole benchmarks in arrival order retains 21\% of the unlimited end-of-stream gain. Keeping a share of the largest shifts for each benchmark retains 77\%. With eight-bit quantisation, that policy retains 97\% at the same budget. We used this development sweep to choose the memory policy before the held-out comparison.
+
+\paragraph{Text embeddings transfer poorly across benchmark families.}
+On development data, ridge regression on multilingual E5-small embeddings closes 18.1\% of the Brier gap between a benchmark-level prediction and a question oracle when folds are random within a benchmark \cite{e5,protocol}. Grouping near-duplicates reduces this to 9.3\%. Holding out entire benchmark families gives $-2.3$\%, increasing error over the benchmark-level prediction. The oracle uses fitted shifts on the evaluation labels. These results are specific to this encoder and regression.
+
+\section{Discussion and limitations}
+\label{sec:limitations}
+
+\paragraph{The available overlap determines the use of memory.}
+Both phases benefit from evidence tied to the questions being evaluated. During a competition run, wider pools make shared answers more likely. Across runs, stored question shifts let the evaluator reuse that information for new systems. This transfer assumes stable question identities. Item revisions and scoring changes may make earlier observations less useful. In a development experiment with successive waves of systems, replacing the old estimate with a fit on the latest wave improved ALC by 0.0188 relative to keeping the initial memory ($[-0.0291,-0.0091]$) \cite{protocol}. This measures memory freshness under the observed sequence of systems.
+
+\paragraph{The chronological shift has several plausible sources.}
+Differences in benchmark domains, system capabilities, and the mix of systems evaluated could all explain the change in observed correctness. One retrospective stream cannot distinguish these explanations. The experiment log records a baseline evaluation on the holdout before the main comparison and reports no configuration changes after the main comparison \cite{protocol}. A follow-up would compare a regularised drift estimate against both static references on an independent chronological split.
+
+\paragraph{Data access and retention.}
+We use existing benchmark records with no participant recruitment. Reproduction requires accepting Measurement DB's access terms. In deployment, the stored offsets and indices would remain subject to the source benchmark's access and retention rules.
+
+\section{Contributions and AI use}
+
+In the competition phase, Arno Demarteau developed the LfHL predictors and led the competition evaluation, Elias Hühne built the initial evaluation harness and ran predictor experiments, and Quentin Geoffroy developed the feature-screening harness and prior variants \cite{lfhl}. In the continual-learning phase, the commit history attributes the implementation and experiment log to Quentin Geoffroy \cite{protocol}.
+
+For the competition, we used Claude Code and Codex for implementation, tests, and refactoring, and Claude for brainstorming and writing. We reviewed and revised the AI-assisted code and text for the workshop submission \cite{lfhl}.
+
+\clearpage
+\begin{thebibliography}{10}
+\bibitem{li2025} Y. Li, J. Ma, M. Ballesteros, Y. Benajiba, and G. Horwood. Active Evaluation Acquisition for Efficient LLM Benchmarking. \emph{ICML}, 2025. \href{https://proceedings.mlr.press/v267/li25bp.html}{Paper}.
+\bibitem{paiec} AIMS Lab. \emph{The Predictive AI Evaluation Competition at NeurIPS 2026}. \href{https://competition.measurementdb.org/}{Competition protocol} and \href{https://github.com/aims-foundations/paiec_baseline}{baseline code}.
+\bibitem{proposal} A. Demarteau, E. Hühne, and Q. Geoffroy. \emph{Learning from a Handful of Labels}. INFO 290T project proposal slides, October 2026. \href{https://docs.google.com/presentation/d/1Ah9lHcMRawZrY2zFWJbG5LHnrtPgA1ox0GLiBaZZgn8/edit}{Slides}.
+\bibitem{lfhl} A. Demarteau, E. Hühne, and Q. Geoffroy. \emph{LfHL: Learning from a Handful of Labels}. PAIEC workshop report, NeurIPS 2026. \href{https://github.com/eliashuehne/paiec/blob/main/report/LfHL\%20-\%20Learning\%20from\%20a\%20Handful\%20of\%20Labels.pdf}{Report}.
+\bibitem{slides} A. Demarteau, E. Hühne, and Q. Geoffroy. \emph{Final Presentation: Learning from a Handful of Labels}. INFO 290T, December 2026. \href{https://docs.google.com/presentation/d/1Pm3H4BChiRssolGaBW8qujuiRPRVE5JclcfgFqNG0iU/edit}{Slides}.
+\bibitem{gem} D. Lopez-Paz and M. Ranzato. Gradient Episodic Memory for Continual Learning. \emph{NeurIPS}, 2017. \href{https://arxiv.org/abs/1706.08840}{Paper}.
+\bibitem{data} Measurement DB. \emph{Measurement Data Bank}. Dataset revision \texttt{54074453}. \href{https://huggingface.co/datasets/aims-foundations/measurement-db}{Dataset card}.
+\bibitem{protocol} PAIEC project repository. \emph{Continual learning for PAIEC}. Course protocol, code, and experiment log, branch \texttt{cl/main}, commit \texttt{bc258c1}. \href{https://github.com/eliashuehne/paiec/blob/bc258c193ab64e13867d51944bc8b148ce175837/docs/cl.md}{Protocol and results}.
+\bibitem{gama} J. Gama, R. Sebastião, and P. P. Rodrigues. On evaluating stream learning algorithms. \emph{Machine Learning}, 90:317--346, 2013. \href{https://doi.org/10.1007/s10994-012-5320-9}{Paper}.
+\bibitem{e5} L. Wang, N. Yang, X. Huang, L. Yang, R. Majumder, and F. Wei. Multilingual E5 Text Embeddings: A Technical Report. 2024. \href{https://arxiv.org/abs/2402.05672}{Paper}.
+\end{thebibliography}
+
+\clearpage
+\appendix
+\section{Supporting materials and reproduction}
+\paragraph{Competition study.}
+The \href{https://github.com/eliashuehne/paiec/tree/main}{PAIEC repository's main branch} contains the competition harness, submission weights, and build and evaluation instructions. The \href{https://github.com/eliashuehne/paiec/blob/main/report/results/numbers.json}{competition results file} holds values used in the workshop paper's figures. For full reproduction commands, see Appendix A of the PAIEC workshop paper \cite{lfhl}. Anonymous peer reviewers on \href{https://openreview.net/}{OpenReview} were broadly supportive of the workshop submission. Their feedback is included with this submission.
+
+\paragraph{Continual-learning study.}
+The \href{https://github.com/eliashuehne/paiec/tree/cl/main}{continual-learning branch} contains the code, the frozen split in \texttt{configs/cl/holdout.json}, and experiment commands and summaries in \texttt{docs/cl.md}. The \href{https://docs.google.com/presentation/d/1Pm3H4BChiRssolGaBW8qujuiRPRVE5JclcfgFqNG0iU/edit}{final presentation} shows the paired effects and intervals. From a clone with Python and dataset access, run:
+
+\begin{verbatim}
+git checkout bc258c1
+git submodule update --init
+python -m pip install -e ".[dev]"
+hf auth login
+python scripts/download_data.py
+python scripts/cl/make_dev_view.py
+python scripts/cl/final_cl.py --final --name cl1_reproduction
+\end{verbatim}
+
+The scoring script produces \texttt{summary.csv}, \texttt{paired.csv}, \texttt{pairs.csv}, and \texttt{config.json} in a timestamped folder under \texttt{runs/cl/final/}. The November 23 run was logged before its code was committed. The commands target the public implementation at \texttt{bc258c1}.
+\end{document}
