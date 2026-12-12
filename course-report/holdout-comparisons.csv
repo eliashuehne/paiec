@@ -1,0 +1,8 @@
+split,candidate,reference,candidate_alc,reference_alc,delta_alc,ci95_low,ci95_high,benchmarks_improved,benchmarks_total,pairs,pool_size
+S1,Drift + run,Frozen,0.2148,0.2139,0.0008,0.0000,0.0018,16,31,448,2
+S1,Drift + run,Static,0.2148,0.2173,-0.0025,-0.0045,-0.0004,20,31,448,2
+S2,Drift + run,Frozen,0.1876,0.1860,0.0016,-0.0004,0.0034,8,26,135,2
+S2,Drift + run,Static,0.1876,0.1852,0.0025,0.0003,0.0045,,26,135,2
+S2,Compact,Frozen,0.1341,0.1860,-0.0519,-0.0780,-0.0289,22,26,135,2
+S2,Compact,Static,0.1341,0.1852,-0.0511,-0.0758,-0.0295,23,26,135,2
+S2,Unlimited,Frozen,0.1310,0.1860,-0.0550,-0.0828,-0.0310,,26,135,2
